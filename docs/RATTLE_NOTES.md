@@ -2128,3 +2128,24 @@ From `image` on the display:
   at the first call; capture it with an IIFE instead (`(r => f => …)(__g)`).
 - **A recursive helper added to the continuation transform needs a `-size`** entry in
   proofs/Invariants.antt even when it only passes `d - 1` on (`cps-switch_region-size`).
+- **The dev check (`tools/rbuild run //script:script.dev -- --only X`) caches by mtime**: after
+  restoring a file from a backup in a mutation check, `cp -p` keeps the old mtime and the next
+  run may reuse the mutated result; `touch` the restored file (wave 49).
+- **The tactic does not know that `++` is associative**: write the spec in the order the code
+  builds the list (`(a ++ b) ++ c`), or split the code so each step appends one piece.
+- **A new branch in a widely used spec (`text_with`, `throw_error`) can make unrelated proofs
+  time out or fail** (loop invariants of callers): mark the new helper spec `unfoldable pub` and
+  answer its own function's goals in proofs/ with `unfolding NAME` + `grind` (wave 49:
+  `is_error`, `error_text`, `stack_text`).
+- **A size lambda takes one binder per parameter, the `self`/`st` pair counted, then `d`**: when
+  the checker says "this λ has N binders, but its type has room for only M", drop binders until
+  it matches (`extras-find_last-size = λ _ _ _ _ _ _ _ d. …` for six parameters).
+- **Pure helpers with `for i in 0..n` / `for &x in slice` loops need no invariant record**; a
+  `while` loop always does, and any loop in a function taking `&mut St` needs a `Spent`
+  invariant. Indexing inside such loops is easiest behind an `if i < v.len()` guard, and
+  arithmetic with `saturating_*` and clamping casts (`small_i64`, `small_usize` in
+  `src/extras.rt`).
+- **Hidden prelude names are U+E000 then `$`** (`cps::hidden`): `\xEE\x80\x80$aw`, not
+  `\xEE\x80\x80aw` (that is the parser's temporaries' namespace: a ReferenceError at run time).
+- **`+` on the prelude's hidden strings (symbols) throws since wave 49**: build them with
+  `"…".concat(…)` in gen/prelude.js.

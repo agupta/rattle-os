@@ -1,0 +1,681 @@
+//! (Wave 49) Library functions and methods without a spec (`specs.native_fn` leaves
+//! `N_FIRST_LIB2` to `N_LAST_LIB2` UNSPECIFIED, `specs.lib_array` and `specs.method_on` the
+//! methods here): `Number.prototype.toPrecision`, `toExponential`, `toLocaleString` (as
+//! `toString`); `parseFloat` (and `Number.parseFloat`); `Array.of`, `Object.fromEntries`,
+//! `String.raw`; `findLast`, `findLastIndex`, `toSorted`, `toReversed`, `with` of arrays.
+//! Tested against node; proved only total, within the budgets.
+//!
+//! `toPrecision` and `toExponential` round the exact decimal value of the double (its digits
+//! computed on big integers here, `exact_digits`), as ECMAScript says (on a tie the larger);
+//! `toExponential()` without digits uses the shortest digits that `float::print` gives.
+
+use crate::*;
+use crate::heap::*;
+use crate::ops::*;
+use crate::builtins::{arg, int, integer, new_array, elems_of, text};
+use float::F64;
+
+/// One billion, the base of `exact_digits`' big integers.
+const BASE: u64 = 1_000_000_000;
+
+/// n as an i64 (at most 10^6).
+fn small_i64(n: usize) -> i64 {
+    if n > 1_000_000 { 1_000_000 } else { n as u64 as i64 }
+}
+
+/// n as a usize (0 below 0, at most 10^6).
+fn small_usize(n: i64) -> usize {
+    if n < 0 { 0 } else if n > 1_000_000 { 1_000_000 } else { n as u64 as usize }
+}
+
+fn byte_at(b: &[u8], i: usize, dflt: u8) -> u8 {
+    if i < b.len() { b[i] } else { dflt }
+}
+
+/// The ASCII digit of v % 10.
+fn digit_of(v: u64) -> u8 {
+    48 + (v % 10) as u8
+}
+
+/// b reversed.
+fn reversed(b: &[u8]) -> Vec<u8> {
+    let mut w: Vec<u8> = Vec::new();
+    w.extend_from_slice(b);
+    let mut out: Vec<u8> = Vec::new();
+    for _ in 0..b.len() {
+        match w.pop() {
+            Some(c) => out.push(c),
+            None => {}
+        }
+    }
+    out
+}
+
+/// n zeros (ASCII).
+fn zeros(n: usize) -> Vec<u8> {
+    let mut z: Vec<u8> = Vec::new();
+    for _ in 0..n {
+        z.push(48);
+    }
+    z
+}
+
+/// Multiplies the base-10^9 little-endian number n by k (≤ 10).
+fn mul_small(n: &mut Vec<u64>, k: u64) {
+    let mut carry: u64 = 0;
+    for i in 0..n.len() {
+        if i < n.len() {
+            let v = n[i].saturating_mul(k).saturating_add(carry);
+            n[i] = v % BASE;
+            carry = v / BASE;
+        }
+    }
+    for _ in 0..3 {
+        if carry > 0 {
+            n.push(carry % BASE);
+            carry = carry / BASE;
+        }
+    }
+}
+
+/// The decimal digits (ASCII) of the base-10^9 little-endian number n, no leading zeros
+/// ("0" for zero).
+fn dec_digits(n: &[u64]) -> Vec<u8> {
+    // Least significant first.
+    let mut le: Vec<u8> = Vec::new();
+    for &limb in n {
+        let mut v = limb;
+        for _ in 0..9 {
+            le.push(digit_of(v));
+            v = v / 10;
+        }
+    }
+    for _ in 0..le.len() {
+        if le.len() > 1 && le[le.len() - 1] == 48 {
+            le.pop();
+        }
+    }
+    if le.len() == 0 {
+        le.push(48);
+    }
+    reversed(le.as_slice())
+}
+
+/// b without its trailing zeros (but one digit at least).
+fn trim_zeros(b: Vec<u8>) -> Vec<u8> {
+    let mut d = b;
+    for _ in 0..d.len() {
+        if d.len() > 1 && d[d.len() - 1] == 48 {
+            d.pop();
+        }
+    }
+    d
+}
+
+/// The exact decimal value of |x| for a finite nonzero double x (bits b): digits d (ASCII, no
+/// leading or trailing zeros) and p with |x| = 0.d × 10^p.
+fn exact_digits(b: u64) -> (Vec<u8>, i64) {
+    let mb = b % 0x8000_0000_0000_0000;
+    let be = mb / 0x0010_0000_0000_0000;
+    let frac = mb % 0x0010_0000_0000_0000;
+    let m = if be == 0 { frac } else { frac + 0x0010_0000_0000_0000 };
+    // x = m × 2^(be − 1075) (or m × 2^−1074 for a subnormal).
+    let mut n: Vec<u64> = Vec::new();
+    n.push(m % BASE);
+    n.push((m / BASE) % BASE);
+    n.push(m / BASE / BASE);
+    if be >= 1075 {
+        for _ in 0..(be - 1075) {
+            mul_small(&mut n, 2);
+        }
+        let digits = dec_digits(n.as_slice());
+        let p = small_i64(digits.len());
+        return (trim_zeros(digits), p);
+    }
+    // m × 2^-s = m × 5^s / 10^s.
+    let s = if be == 0 { 1074 } else { 1075 - be };
+    for _ in 0..s {
+        mul_small(&mut n, 5);
+    }
+    let digits = dec_digits(n.as_slice());
+    let p = small_i64(digits.len()).saturating_sub(s as i64);
+    (trim_zeros(digits), p)
+}
+
+/// |x| (finite, nonzero, bits b) rounded to s ≥ 1 significant digits: the s digits r and the
+/// exponent e of its leading digit (|x| ≈ r[0].r[1…] × 10^e); a tie rounds up (ECMAScript: the
+/// larger n).
+fn round_to(b: u64, s: usize) -> (Vec<u8>, i64) {
+    let (d, p) = exact_digits(b);
+    let mut r: Vec<u8> = Vec::new();
+    for i in 0..s {
+        r.push(byte_at(d.as_slice(), i, 48));
+    }
+    let e = p.saturating_sub(1);
+    if byte_at(d.as_slice(), s, 48) < 53 {
+        return (r, e);
+    }
+    // Add one at the last digit, least significant first.
+    let mut le = reversed(r.as_slice());
+    let mut carry = true;
+    for i in 0..le.len() {
+        if carry && i < le.len() {
+            if le[i] >= 57 {
+                le[i] = 48;
+            } else {
+                le[i] = le[i] + 1;
+                carry = false;
+            }
+        }
+    }
+    if carry {
+        // 99…9 became 00…0: 10…0, one place up.
+        let mut out = zeros(s);
+        if out.len() > 0 {
+            out[0] = 49;
+        }
+        return (out, e.saturating_add(1));
+    }
+    (reversed(le.as_slice()), e)
+}
+
+/// The value of ASCII digit c (0 for anything else).
+fn digit_i64(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { (c - 48) as i64 } else { 0 }
+}
+
+/// The shortest digits of |x| (finite, nonzero, bits b) and the exponent of the leading one,
+/// read from `float::print`'s text ("123.45", "0.00012", "1.5e+21", "1e-7").
+fn shortest(b: u64) -> (Vec<u8>, i64) {
+    let t = float::print(F64 { bits: b % 0x8000_0000_0000_0000 });
+    let mut digits: Vec<u8> = Vec::new();
+    // Digits before the point (the text's integer part), zeros after the point before the
+    // first nonzero digit, the exponent.
+    let mut int_len: i64 = 0;
+    let mut lead: i64 = 0;
+    let mut seen_point = false;
+    let mut ex: i64 = 0;
+    let mut ex_neg = false;
+    let mut in_ex = false;
+    for &c in t.as_slice() {
+        if in_ex {
+            if c == 45 {
+                ex_neg = true;
+            } else if ex < 100000 {
+                ex = ex.saturating_mul(10).saturating_add(digit_i64(c));
+            }
+        } else if c == 101 {
+            in_ex = true;
+        } else if c == 46 {
+            seen_point = true;
+        } else {
+            if !seen_point {
+                int_len = int_len.saturating_add(1);
+            }
+            if digits.len() == 0 && c == 48 {
+                if seen_point {
+                    lead = lead.saturating_add(1);
+                }
+            } else {
+                digits.push(c);
+            }
+        }
+    }
+    let digits = trim_zeros(digits);
+    let ex = if ex_neg { 0i64.saturating_sub(ex) } else { ex };
+    // "0.00012": the integer part is the 0; the leading digit is lead + 1 places after the point.
+    let e = if byte_at(t.as_slice(), 0, 48) == 48 && int_len == 1 {
+        ex.saturating_sub(lead).saturating_sub(1)
+    } else {
+        ex.saturating_add(int_len).saturating_sub(1)
+    };
+    (digits, e)
+}
+
+/// Appends "e+N" / "e-N".
+fn put_exp(out: &mut Vec<u8>, e: i64) {
+    out.push(101);
+    out.push(if e < 0 { 45 } else { 43 });
+    let mut v: u64 = if e < 0 { small_usize(0i64.saturating_sub(e)) as u64 } else { small_usize(e) as u64 };
+    let mut le: Vec<u8> = Vec::new();
+    for _ in 0..8 {
+        if v > 0 || le.len() == 0 {
+            le.push(digit_of(v));
+            v = v / 10;
+        }
+    }
+    out.extend_from_slice(reversed(le.as_slice()).as_slice());
+}
+
+/// `d.ddde±N` from digits r and exponent e (a "-" first if neg).
+fn exp_text(neg: bool, r: &[u8], e: i64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45);
+    }
+    let mut first = true;
+    for &c in r {
+        out.push(c);
+        if first {
+            first = false;
+            if r.len() > 1 {
+                out.push(46);
+            }
+        }
+    }
+    put_exp(&mut out, e);
+    out
+}
+
+/// Whether bits b are a finite double.
+fn finite(b: u64) -> bool {
+    b % 0x8000_0000_0000_0000 < 0x7FF0_0000_0000_0000
+}
+
+/// Whether bits b are -0 or +0.
+fn zero(b: u64) -> bool {
+    b % 0x8000_0000_0000_0000 == 0
+}
+
+/// Whether bits b are negative (not -0).
+fn negative(b: u64) -> bool {
+    b >= 0x8000_0000_0000_0000 && !zero(b)
+}
+
+/// The text of `x.toExponential(f)` for finite x (bits b), 0 ≤ f ≤ 100; shortest digits if
+/// `short` (no argument given).
+fn exponential_text(b: u64, f: usize, short: bool) -> Vec<u8> {
+    let (r, e) = if zero(b) {
+        (zeros(if short { 1 } else { f.saturating_add(1) }), 0)
+    } else if short {
+        shortest(b)
+    } else {
+        round_to(b, f.saturating_add(1))
+    };
+    exp_text(negative(b), r.as_slice(), e)
+}
+
+/// `x.toExponential(f)` (ECMA-262 21.1.3.2).
+pub fn to_exponential<H: Host>(st: &mut St<H>, b: u64, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let fd = arg(args, 0);
+    let f = match integer(st, fd, d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if !finite(b) {
+        return string(st, float::print(F64 { bits: b }));
+    }
+    if f < 0 || f > 100 {
+        return range_error(st);
+    }
+    let short = match fd {
+        Value::VUndef => true,
+        _ => false,
+    };
+    string(st, exponential_text(b, small_usize(f), short))
+}
+
+/// The text of `x.toPrecision(p)` for finite x (bits b) and 1 ≤ p ≤ 100.
+fn precision_text(b: u64, p: usize) -> Vec<u8> {
+    let (r, e) = if zero(b) { (zeros(p), 0) } else { round_to(b, p) };
+    let neg = negative(b);
+    if e < -6 || e >= small_i64(p) {
+        return exp_text(neg, r.as_slice(), e);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if neg {
+        out.push(45);
+    }
+    if e >= 0 {
+        // The point after e + 1 digits (none after the last).
+        let k = small_usize(e.saturating_add(1));
+        for i in 0..r.len() {
+            if i == k {
+                out.push(46);
+            }
+            out.push(byte_at(r.as_slice(), i, 48));
+        }
+    } else {
+        out.push(48);
+        out.push(46);
+        out.extend_from_slice(zeros(small_usize(0i64.saturating_sub(e.saturating_add(1)))).as_slice());
+        out.extend_from_slice(r.as_slice());
+    }
+    out
+}
+
+/// `x.toPrecision(p)` (ECMA-262 21.1.3.5).
+pub fn to_precision<H: Host>(st: &mut St<H>, b: u64, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let pv = arg(args, 0);
+    match pv {
+        Value::VUndef => return string(st, float::print(F64 { bits: b })),
+        _ => {}
+    }
+    let p = match integer(st, pv, d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if !finite(b) {
+        return string(st, float::print(F64 { bits: b }));
+    }
+    if p < 1 || p > 100 {
+        return range_error(st);
+    }
+    string(st, precision_text(b, small_usize(p)))
+}
+
+/// Whether the bytes of b from i start a white space or line terminator of ECMAScript's
+/// (StrWhiteSpaceChar), and its length (0 if not).
+fn space_at(b: &[u8], i: usize) -> usize {
+    if i >= b.len() {
+        return 0;
+    }
+    let c = b[i];
+    if c == 9 || c == 10 || c == 11 || c == 12 || c == 13 || c == 32 {
+        return 1;
+    }
+    let c1 = if i + 1 < b.len() { b[i + 1] } else { 0 };
+    let c2 = if i + 2 < b.len() { b[i + 2] } else { 0 };
+    if c == 0xC2 && c1 == 0xA0 {
+        return 2;
+    }
+    if c == 0xEF && c1 == 0xBB && c2 == 0xBF {
+        return 3;
+    }
+    if c == 0xE1 && c1 == 0x9A && c2 == 0x80 {
+        return 3;
+    }
+    if c == 0xE2 && c1 == 0x80 && ((c2 >= 0x80 && c2 <= 0x8A) || c2 == 0xA8 || c2 == 0xA9 || c2 == 0xAF) {
+        return 3;
+    }
+    if c == 0xE2 && c1 == 0x81 && c2 == 0x9F {
+        return 3;
+    }
+    if c == 0xE3 && c1 == 0x80 && c2 == 0x80 {
+        return 3;
+    }
+    0
+}
+
+fn digit_at(b: &[u8], i: usize) -> bool {
+    i < b.len() && b[i] >= 48 && b[i] <= 57
+}
+
+/// The end of the run of decimal digits of b from i (i ≤ length b).
+fn digits_from(b: &[u8], i: usize) -> usize {
+    let mut j = i;
+    for _ in 0..b.len() {
+        if j < b.len() && b[j] >= 48 && b[j] <= 57 {
+            j += 1;
+        }
+    }
+    j
+}
+
+/// `parseFloat(s)` of text s (ECMA-262 19.2.4): white space skipped, then the longest prefix
+/// that is a StrDecimalLiteral (`Infinity` with a sign, or digits, a fraction, an exponent),
+/// its value (`float::parse`); NaN if there is none.
+pub fn parse_float_text(s: &[u8]) -> u64 {
+    let nan: u64 = 0x7FF8_0000_0000_0000;
+    let mut i: usize = 0;
+    let mut skipping = true;
+    for _ in 0..s.len() {
+        if skipping {
+            let n = space_at(s, i);
+            if n == 0 || i > s.len() || n > s.len() - i {
+                skipping = false;
+            } else {
+                i += n;
+            }
+        }
+    }
+    if i > s.len() {
+        return nan;
+    }
+    let start = i;
+    let mut j = i;
+    if j < s.len() && (s[j] == 43 || s[j] == 45) {
+        j += 1;
+    }
+    if s.len() - j >= 8 && &s[j..j + 8] == b"Infinity".as_slice() {
+        return float::parse(&s[start..j + 8]).bits;
+    }
+    let a = digits_from(s, j);
+    let mut end = a;
+    let mut any = a > j;
+    if end < s.len() && s[end] == 46 {
+        let f = digits_from(s, end + 1);
+        if f > end + 1 {
+            any = true;
+        }
+        if any {
+            end = f;
+        }
+    }
+    if !any {
+        return nan;
+    }
+    if end < s.len() && (s[end] == 101 || s[end] == 69) {
+        let mut k = end + 1;
+        if k < s.len() && (s[k] == 43 || s[k] == 45) {
+            k += 1;
+        }
+        if digit_at(s, k) {
+            end = digits_from(s, k);
+        }
+    }
+    if end > s.len() || start > end {
+        return nan;
+    }
+    float::parse(&s[start..end]).bits
+}
+
+/// `parseFloat(v)` (an object with a script `toString`/`valueOf` converted through it).
+pub fn parse_float<H: Host>(st: &mut St<H>, p: &Program, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let v = if crate::prim::user_prim(st, v) {
+        match crate::prim::prim_below(st, p, v, A_STRING_T, d) {
+            Done::DNormal(x) => x,
+            other => return other,
+        }
+    } else {
+        v
+    };
+    let t = match text(st, v, d) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    Done::DNormal(Value::VNum(parse_float_text(t.as_slice())))
+}
+
+/// `Array.of(...items)`.
+pub fn array_of<H: Host>(st: &mut St<H>, a: &[Value]) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut vs: Vec<Value> = Vec::new();
+    vs.extend_from_slice(a);
+    new_array(st, vs)
+}
+
+/// vs reversed.
+fn reversed_values(vs: &[Value]) -> Vec<Value> {
+    let mut w: Vec<Value> = Vec::new();
+    w.extend_from_slice(vs);
+    let mut out: Vec<Value> = Vec::new();
+    for _ in 0..vs.len() {
+        match w.pop() {
+            Some(v) => out.push(v),
+            None => {}
+        }
+    }
+    out
+}
+
+/// `a.toReversed()`, `a.with(i, v)` of array c (new arrays).
+pub fn array_copy<H: Host>(st: &mut St<H>, c: usize, k: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let vs = elems_of(st, c);
+    let len = vs.len();
+    if k == A_TOREVERSED {
+        return new_array(st, reversed_values(vs.as_slice()));
+    }
+    // `with`: the relative index must be in range.
+    let n = match integer(st, arg(args, 0), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let li = if len > 9007199254740991 { 9007199254740991 } else { len as u64 as i64 };
+    let at = if n < 0 { n.saturating_add(li) } else { n };
+    if at < 0 || at >= li {
+        return range_error(st);
+    }
+    let mut out = vs;
+    let ai = at as u64 as usize;
+    if ai < out.len() {
+        out[ai] = arg(args, 1);
+    }
+    new_array(st, out)
+}
+
+/// `a.findLast(f, t)`, `a.findLastIndex(f, t)` of array c (`k` says which).
+pub fn find_last<H: Host>(st: &mut St<H>, p: &Program, c: usize, k: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let f = arg(args, 0);
+    let t = arg(args, 1);
+    match f {
+        Value::VRef(_) => {}
+        Value::VNative(_) => {}
+        Value::VHost(_) => {}
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    }
+    let vs = elems_of(st, c);
+    let mut i = vs.len();
+    while i > 0 {
+        i -= 1;
+        let v = if i < vs.len() { vs[i] } else { Value::VUndef };
+        let mut three = Vec::new();
+        three.push(v);
+        three.push(int(i));
+        three.push(Value::VRef(c));
+        let r = match crate::eval::call_back(st, p, f, t, three, d) {
+            Done::DNormal(r) => r,
+            other => return other,
+        };
+        if truthy(st, r) {
+            return Done::DNormal(if k == A_FINDLAST { v } else { int(i) });
+        }
+    }
+    Done::DNormal(if k == A_FINDLAST { Value::VUndef } else { Value::VNum(0xBFF0_0000_0000_0000) })
+}
+
+/// The copy of array c that `a.toSorted(f)` sorts (`methods::sort`, called by `eval::array_call`):
+/// a TypeError if f is neither undefined nor a function.
+pub fn sorted_copy<H: Host>(st: &mut St<H>, c: usize, args: &[Value]) -> Result<usize, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match arg(args, 0) {
+        Value::VUndef => {}
+        Value::VRef(_) => {}
+        Value::VNative(_) => {}
+        Value::VHost(_) => {}
+        _ => return Err(type_error(st, A_M_NOT_FUNCTION)),
+    }
+    let vs = elems_of(st, c);
+    match alloc(st, Cell::CArr(vs)) {
+        Some(c2) => Ok(c2),
+        None => Err(Done::DHalt(H_HEAP)),
+    }
+}
+
+/// `Object.fromEntries(it)`: an object with a property for each entry (an array's elements or,
+/// for another iterable, its iterator's values): entry[0] the key, entry[1] the value.
+pub fn from_entries<H: Host>(st: &mut St<H>, p: &Program, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let arr = match v {
+        Value::VRef(c) => if kind(st, c) == K_ARR { Some(c) } else { None },
+        _ => None,
+    };
+    let items = match arr {
+        Some(c) => elems_of(st, c),
+        None => match crate::eval::spread_iter(st, p, v, d) {
+            Ok(xs) => xs,
+            Err(e) => return e,
+        },
+    };
+    let o = match alloc(st, Cell::CObj(Vec::new())) {
+        Some(o) => o,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let mut i = 0;
+    while i < items.len() {
+        let e = items[i];
+        let ea = match e {
+            Value::VRef(x) => if kind(st, x) == K_ARR { Some(x) } else { None },
+            _ => return type_error(st, A_M_NOT_FUNCTION),
+        };
+        let (k, val) = match ea {
+            Some(x) => {
+                let es = elems_of(st, x);
+                (if es.len() > 0 { es[0] } else { Value::VUndef }, if es.len() > 1 { es[1] } else { Value::VUndef })
+            }
+            None => {
+                let k = match get_bytes(st, e, b"0") {
+                    Done::DNormal(k) => k,
+                    other => return other,
+                };
+                let val = match get_bytes(st, e, b"1") {
+                    Done::DNormal(val) => val,
+                    other => return other,
+                };
+                (k, val)
+            }
+        };
+        match put_key(st, Value::VRef(o), k, val, d) {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+        i += 1;
+    }
+    Done::DNormal(Value::VRef(o))
+}
+
+/// `String.raw(strings, ...subs)`: the strings' `raw` texts with the substitutions' texts
+/// between them.
+pub fn string_raw<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let raw = match get_bytes(st, arg(a, 0), b"raw") {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let parts = match raw {
+        Value::VRef(r) => if kind(st, r) == K_ARR { elems_of(st, r) } else { return type_error(st, A_M_NOT_FUNCTION) },
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let t = match text(st, parts[i], d) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        out.extend_from_slice(t.as_slice());
+        if i + 1 < parts.len() && i + 1 < a.len() {
+            let s = match text(st, a[i + 1], d) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            out.extend_from_slice(s.as_slice());
+        }
+        i += 1;
+    }
+    string(st, out)
+}

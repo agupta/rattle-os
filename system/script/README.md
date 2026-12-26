@@ -255,9 +255,9 @@ blocks, expression statements, empty statements. Automatic semicolon insertion a
 end; the restricted productions `return`/`throw`/postfix `++`/`--`.
 
 Expressions: number literals (decimal with fraction and exponent, `.5`, `5.`, `0x`, `0o`, `0b`;
-no separators `1_000`, BigInts `1n` or legacy octals `012`), whose value is the nearest double
-(`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
-\uHHHH \u{H…}`, line continuations); untagged templates; `true`, `false`, `null`, `undefined`,
+separators `1_000` since wave 49; no BigInts `1n` or legacy octals `012`), whose value is the
+nearest double (`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
+\uHHHH \u{H…}`, line continuations); templates, since wave 49 tagged ones too; `true`, `false`, `null`, `undefined`,
 `NaN`, `Infinity`; array and object literals (string, number, identifier and computed `[k]`
 keys, shorthand properties, method shorthand, `get`/`set` accessors, `...spread` of arrays in
 array literals and of objects in object literals, holes `[a, , b]`); regular expression
@@ -277,7 +277,7 @@ of a named constructor (a script function or class, `Error`, `TypeError`, `Range
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
 Anything else (class fields, `await` in the rest of an optional chain, `yield*` in an async
-generator (its call rejects with a TypeError), tagged templates)
+generator (its call rejects with a TypeError), `with`, BigInt literals, class fields)
 is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
@@ -703,6 +703,24 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   endless iterator never ends (ES takes only what the pattern needs). Tested against node:
   `async_iter.js`.
 
+- **Numbers, strings, arrays** (`src/extras.rt`, only tested; their specs leave them
+  UNSPECIFIED: `method_on` for the number methods, `lib_array` for the array methods,
+  `N_FIRST_LIB2`..`N_LAST_LIB2` for the functions): `toPrecision` and `toExponential` round the
+  exact decimal value of the double (digits on base-10^9 big integers, a tie upwards, as
+  ECMAScript says), `toExponential()` uses `float::print`'s shortest digits; `toLocaleString`
+  of a number is its `toString` (node writes `1,234.5`); `parseFloat` and `Number.parseFloat`
+  (the longest StrDecimalLiteral prefix, then `float::parse`), `Number.parseInt` is
+  `parseInt`; `findLast`, `findLastIndex`, `toSorted`, `toReversed`, `with`; `Object.fromEntries`
+  (arrays as entries, or `"0"`/`"1"` of other objects; an iterable through the iterator);
+  `Array.of`; `String.raw` (also as a function on `{raw: [...]}`); `globalThis`, an object with
+  the built-in globals made at the start (not the script's own globals: a departure); static
+  blocks `static { … }` (`(function () { … }).call(Name)`); tagged templates call the tag with
+  the array of cooked strings and the substitutions (the array has no `raw`, arrays having no
+  named properties here, and is a new array at each call; ``String.raw`…` `` is written as a
+  template of the raw texts by the parser); numeric separators (`lex::digit_run`). Labelled
+  blocks and `catch` without a binding already worked. Tested against node:
+  `numbers_wave49.js`.
+
 Mutation checks for wave 49 (each made the check fail, then was undone): `put_refusal`
 ignoring `writable` (`ops-put_refusal`); `lock_in` keeping the lower level (`heap-lock_in`);
 `push_shown` ignoring `enumerable` (`builtins-push_shown`); `array_pop` allowing a sealed
@@ -713,7 +731,10 @@ only its left operand for a symbol (`ops-plus`); `sym_desc` misreading the `$for
 `Error.prototype` for every kind (`ops-error_inst`); `throw_error` making `message` enumerable
 (`ops-throw_error`); `cause_on` making `cause` enumerable (`eval-cause_on`); (item 3, only
 tested, so checked by the corpus) `@agen` answering a `yield` with `done: true` made
-`async_iter.js` differ from node.
+`async_iter.js` differ from node; (item 4) `native_get` giving `Array.of` as
+`Object.fromEntries` (`ops-native_member`); `array_member` giving `toReversed` as `toSorted`
+(`ops-array_member`); (only tested) `round_to` rounding a 5 down made `numbers_wave49.js`
+differ from node.
 
 ## What is only tested
 
@@ -782,10 +803,12 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   functions have no spec (UNSPECIFIED: `Agrees` holds trivially there).
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
-- Wave 43 leftovers not done (in the brief's order): `Array.prototype.findLast`,
-  `findLastIndex`, `toSorted` (`includes` with NaN and `String.prototype.at` already worked);
-  `String.prototype.normalize`; `Number.prototype.toPrecision` (absent) and specs of `toFixed` /
-  `toPrecision` (number formatting stays tested only).
+- Missing (listed, wave 49): `String.prototype.normalize`; BigInt (`1n` is a syntax error,
+  there is no `BigInt`); `with` (a syntax error); `eval` (not defined: a ReferenceError);
+  `yield*` in an async generator; class fields. Specs of `toFixed`, `toPrecision`,
+  `toExponential` and of StringToNumber: number formatting and parsing stay tested only
+  (`float::fixed` and `float::parse` have no spec in `//float`; `float::print` is proved
+  `≡ specs.print_text`, and the engine's number-to-text is stated with `print_text`).
 - The stack per depth unit is measured, not proved.
 - Time per step is not bounded by the step budget alone: string operations (`indexOf`, `split`,
   `+`) take time linear (or, for `indexOf`, the product of the lengths) in strings that the heap
