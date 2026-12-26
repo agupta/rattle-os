@@ -1,5 +1,8 @@
-"""A Python model of boxes' specs (specs/*.antt), written function by function from them, and of
-the demo's random pages. `check.py` compares its pictures with the Rattle demo's, pixel for pixel.
+"""A Python model of boxes' specs (specs/*.antt), written function by function from them, with the
+console font (`Console`: gfx's character font scaled by `scale_of`) and of the painter (display
+list, glyph masks blended in the text colour, pictures scaled by nearest neighbour), and of the
+demo's random pages and picture. `check.py` compares its pictures with the Rattle demo's, pixel
+for pixel.
 
 Natural-number subtraction in the specs is truncated at 0: here `sub`.
 """
@@ -79,25 +82,39 @@ class Rec:
         return r
 
 
-# ---------------------------------------------------------------- Metrics
+# ---------------------------------------------------------------- Metrics (the console font)
 def scale_of(p):
     return min(4, max(1, (p + 8) // 16))
 
 
-def adv(s):
-    return 8 * s
+def utf8_decode(bs):
+    """gfx's decoder (specs/Decode.antt): each maximal subpart of an ill-formed sequence is U+FFFD,
+    as Python's own decoder does it."""
+    return [ord(c) for c in bytes(bs).decode('utf-8', 'replace')]
 
 
-def ascent(s):
-    return 13 * s
+def cwidth(k, p, t):
+    return sat(8 * scale_of(p) * len(utf8_decode(t)))
 
 
-def em(s):
-    return 16 * s
+class Ext:
+    def __init__(self):
+        self.family = 0
+        self.italic = False
+        self.valign = 0
+        self.decoration = 0
+        self.text_indent = Len(0, 0)
+        self.letter_spacing = 0
+        self.word_spacing = 0
+        self.overflow = 0
+        self.hidden = False
+        self.opacity = 255
+        self.radius = 0
+        self.marker_outside = False
 
 
-def text_width(s, n):
-    return sat(8 * s * n)
+def key_of(bold, e):
+    return (e.family if e.family < 3 else 0) * 4 + (2 if bold else 0) + (1 if e.italic else 0)
 
 
 # ---------------------------------------------------------------- Width
@@ -216,16 +233,28 @@ def keeps_nl(m):
     return m in (1, 3, 4)
 
 
-def tscale(t):
-    return scale_of(t.font_size)
+def ts_of(s, e):
+    sc = scale_of(s.font_size)
+    k = key_of(s.bold, e)
+    return Rec(s=s, e=e, asc=13 * sc, desc=3 * sc, lgap=0,
+               spw=sat(cwidth(k, s.font_size, [32]) + e.letter_spacing + e.word_spacing))
+
+
+def tkey(t):
+    return key_of(t.s.bold, t.e)
+
+
+def em_of(t):
+    return sat(t.asc + t.desc)
 
 
 def lh_of(t):
-    return max(t.line_height, em(tscale(t)))
+    n = sat(em_of(t) + t.lgap) if t.s.line_height == 0 else t.s.line_height
+    return max(n, em_of(t))
 
 
 def t_a(t):
-    return ascent(tscale(t)) + sub(lh_of(t), em(tscale(t))) // 2
+    return t.asc + sub(lh_of(t), em_of(t)) // 2
 
 
 def t_d(t):
@@ -233,49 +262,74 @@ def t_d(t):
 
 
 def gap_of(t, sp, empty):
-    if collapses(t.white_space):
-        return adv(tscale(t)) if sp > 0 and not empty else 0
-    return sat(sp * adv(tscale(t)))
+    if collapses(t.s.white_space):
+        return t.spw if sp > 0 and not empty else 0
+    return sat(sp * t.spw)
 
 
 def brk_of(t, sp):
-    return sp > 0 and wraps(t.white_space)
+    return sp > 0 and wraps(t.s.white_space)
+
+
+def vis_color(t):
+    return 0 if t.e.hidden else t.s.color
 
 
 def piece(**kw):
-    d = dict(kind=0, src=0, x=0, w=0, up=0, bh=0, a=0, dn=0, brk=False, scale=0, bold=False, color=0,
-             img=0, off=0, len=0, num=0)
+    d = dict(kind=0, src=0, x=0, w=0, up=0, bh=0, a=0, dn=0, brk=False, key=0, px=0, color=0,
+             img=0, off=0, len=0, num=0, deco=0, ls=0)
     d.update(kw)
     return Rec(**d)
 
 
 def word_piece(i, st):
     t = st.tx
-    s = tscale(t)
-    return piece(kind=2, src=i, w=text_width(s, len(st.text) - st.ws), up=ascent(s), bh=em(s), a=t_a(t),
-                 dn=t_d(t), brk=brk_of(t, st.sp), scale=s, bold=t.bold, color=t.color, off=st.ws,
-                 len=len(st.text) - st.ws)
+    word = st.text[st.ws:]
+    w = sat(cwidth(tkey(t), t.s.font_size, word) + t.e.letter_spacing * len(utf8_decode(word)))
+    return piece(kind=2, src=i, w=w, up=t.asc, bh=em_of(t), a=t_a(t), dn=t_d(t), brk=brk_of(t, st.sp),
+                 key=tkey(t), px=t.s.font_size, color=vis_color(t), off=st.ws, len=len(st.text) - st.ws,
+                 deco=t.e.decoration, ls=t.e.letter_spacing)
+
+
+def va_up(t, h):
+    v = t.e.valign
+    if v == 1:
+        return t_a(t)
+    if v == 2:
+        return h // 2 + t.asc // 4
+    if v == 3:
+        return sub(h, t_d(t))
+    if v == 4:
+        return t.asc
+    if v == 5:
+        return sub(h, t.desc)
+    return h
 
 
 def image_piece(i, st, w, h, ident):
-    return piece(kind=3, src=i, w=w, up=h, bh=h, a=h, dn=0, brk=wraps(st.tx.white_space), img=ident)
+    up = sat(va_up(st.tx, h))
+    return piece(kind=3, src=i, w=w, up=up, bh=h, a=up, dn=sub(h, up), brk=wraps(st.tx.s.white_space),
+                 color=0 if st.tx.e.hidden else 0xFF000000, img=ident)
 
 
-def mdigits(n):
-    return 1 if n < 10 else (2 if n < 100 else 3)
+def mtext(n):
+    if n < 10:
+        return [48 + n % 10, 46]
+    if n < 100:
+        return [48 + n // 10 % 10, 48 + n % 10, 46]
+    return [48 + n // 100 % 10, 48 + n // 10 % 10, 48 + n % 10, 46]
 
 
 def marker_piece(i, st, s):
     t = st.tx
-    sc = tscale(t)
-    w = adv(sc) if s.list_style == 1 else (mdigits(s.list_number) + 1) * adv(sc)
-    return piece(kind=4, src=i, w=w, up=ascent(sc), bh=em(sc), a=t_a(t), dn=t_d(t), brk=False, scale=sc,
-                 bold=t.bold, color=t.color, num=0 if s.list_style == 1 else s.list_number)
+    w = t.spw if s.list_style == 1 else sat(cwidth(tkey(t), t.s.font_size, mtext(s.list_number)))
+    return piece(kind=4, src=i, w=w, up=t.asc, bh=em_of(t), a=t_a(t), dn=t_d(t), brk=False, key=tkey(t),
+                 px=t.s.font_size, color=vis_color(t), num=0 if s.list_style == 1 else s.list_number)
 
 
 def frag(**kw):
     d = dict(kind=0, depth=0, src=0, x=0, y=0, w=0, h=0, cx=0, cy=0, cw=0, mx0=0, mx1=0, want=0, brk=False,
-             scale=0, bold=False, color=0, img=0, off=0, len=0, num=0)
+             key=0, px=0, base=0, color=0, img=0, off=0, len=0, num=0, deco=0, ls=0)
     d.update(kw)
     return Rec(**d)
 
@@ -294,9 +348,9 @@ def l_d(st, l):
 
 def l_off(st, l):
     r = max([0] + [p.x + p.w for p in l])
-    if st.cur.style.text_align == 1:
+    if st.cur.style.s.text_align == 1:
         return sub(st.cur.cw, r)
-    if st.cur.style.text_align == 2:
+    if st.cur.style.s.text_align == 2:
         return sub(st.cur.cw, r) // 2
     return 0
 
@@ -306,8 +360,8 @@ def piece_frag(b, y, a, d, p):
     top = sadd(y, sub(a, p.up))
     w = sadd(x, p.w) - x
     return frag(kind=p.kind, depth=d, src=p.src, x=x, y=top, w=w, h=sadd(top, p.bh) - top, cx=x, cy=top, cw=w,
-                mx0=x, mx1=sadd(x, p.w), brk=p.brk, scale=p.scale, bold=p.bold, color=p.color, img=p.img,
-                off=p.off, len=p.len, num=p.num)
+                mx0=x, mx1=sadd(x, p.w), brk=p.brk, key=p.key, px=p.px, base=p.up, color=p.color, img=p.img,
+                off=p.off, len=p.len, num=p.num, deco=p.deco, ls=p.ls)
 
 
 def emit(st, l):
@@ -371,11 +425,11 @@ def end_word(i, st):
 
 
 def ws_byte(st, b):
-    if b == 10 and keeps_nl(st.tx.white_space):
+    if b == 10 and keeps_nl(st.tx.s.white_space):
         emit(st, st.line)
         st.sp = 0
     else:
-        st.sp = 1 if collapses(st.tx.white_space) else sat(st.sp + 1)
+        st.sp = 1 if collapses(st.tx.s.white_space) else sat(st.sp + 1)
 
 
 def text_run(i, st, t):
@@ -397,6 +451,7 @@ def bound(st):
     if st.line:
         emit(st, st.line)
     st.sp = 0
+    st.lw = 0
 
 
 def mark(i, s, st):
@@ -418,16 +473,18 @@ def f_right(c, s):
     return sadd(f_left(c, s), used_w(s, c.cw) + hpad(s))
 
 
-def open_frame(i, n, m, c, tx, s):
-    return Rec(saved=c, tx=tx, style=s, src=i, start=n, slot=m, x=f_left(c, s), y=f_top(c, s),
+def open_frame(i, n, m, c, tx, t):
+    s = t.s
+    return Rec(saved=c, tx=tx, style=t, src=i, start=n, slot=m, x=f_left(c, s), y=f_top(c, s),
                w=f_right(c, s) - f_left(c, s), mx0=c.cx, mx1=sadd(f_right(c, s), used_mr(s, c.cw)),
                want=sat(wanted(s, c.cw)), ccx=sadd(f_left(c, s), s.border_left + s.padding_left),
                ccw=sat(used_w(s, c.cw)), ccy=sadd(f_top(c, s), s.border_top + s.padding_top))
 
 
-def child_cur(c, s, f):
-    h = hspec(s, c.hset, c.ch)
-    return Rec(depth=c.depth + 1, cx=f.ccx, cw=f.ccw, cy=f.ccy, hset=h is not None, ch=0 if h is None else sat(h),
+def child_cur(c, t, f):
+    h = hspec(t.s, c.hset, c.ch)
+    s = t
+    return Rec(cnt=0, depth=c.depth + 1, cx=f.ccx, cw=f.ccw, cy=f.ccy, hset=h is not None, ch=0 if h is None else sat(h),
                y=f.ccy, pm=0, style=s)
 
 
@@ -438,29 +495,41 @@ def open_block(i, st, s):
     st.kinds.append(True)
     st.cur = child_cur(st.cur, s, f)
     st.tx = s
+    st.lw = sat(px_of(s.e.text_indent, st.cur.cw))
 
 
-def open_el(i, st, s):
+def li_num(c, s):
+    if s.list_number == 0:
+        return c.cnt + 1 if c.cnt < TOP else c.cnt
+    return s.list_number
+
+
+def open_el(i, st, s, e):
     if s.display == 3:
         st.skip = 1
     elif s.display in (1, 4) and st.cur.depth < MAXD:
+        n = li_num(st.cur, s)
+        if s.display == 4:
+            st.cur = st.cur.copy(cnt=n)
         bound(st)
-        open_block(i, st, s)
-        mark(i, s, st)
+        open_block(i, st, ts_of(s, e))
+        s2 = Rec(**s.__dict__)
+        s2.list_number = n
+        mark(i, s2, st)
     else:
         st.txs.append(st.tx)
         st.kinds.append(False)
-        st.tx = s
+        st.tx = ts_of(s, e)
 
 
 def used_h(f, c):
     if c.hset:
         return c.ch
-    return hclamp(f.style, f.saved.hset, f.saved.ch, sub(sat(c.y + c.pm), c.cy))
+    return hclamp(f.style.s, f.saved.hset, f.saved.ch, sub(sat(c.y + c.pm), c.cy))
 
 
 def bottom_of(f, c):
-    return sadd(c.cy, used_h(f, c) + f.style.padding_bottom + f.style.border_bottom)
+    return sadd(c.cy, used_h(f, c) + f.style.s.padding_bottom + f.style.s.border_bottom)
 
 
 def close_el(st):
@@ -477,25 +546,44 @@ def close_el(st):
         st.out.append(frag(kind=0, depth=f.saved.depth, src=f.src, x=f.x, y=f.y, w=f.w, h=sub(bot, f.y), cx=c.cx,
                            cy=c.cy, cw=c.cw, mx0=f.mx0, mx1=f.mx1, want=f.want))
         if f.slot < len(st.boxes):
-            st.boxes[f.slot] = Rec(x=f.x, y=f.y, w=f.w, h=sub(bot, f.y), bg=f.style.background,
-                                   bt=f.style.border_top, br=f.style.border_right, bb=f.style.border_bottom,
-                                   bl=f.style.border_left, bc=f.style.border_color)
-        st.cur = f.saved.copy(y=bot, pm=sat(mbv(f.style, f.saved.cw)))
+            fs = f.style.s
+            hid = f.style.e.hidden
+            st.boxes[f.slot] = Rec(x=f.x, y=f.y, w=f.w, h=sub(bot, f.y), bg=0 if hid else fs.background,
+                                   bt=fs.border_top, br=fs.border_right, bb=fs.border_bottom,
+                                   bl=fs.border_left, bc=0 if hid else fs.border_color)
+        st.cur = f.saved.copy(y=bot, pm=sat(mbv(fs, f.saved.cw)))
         st.tx = f.tx
     elif st.txs:
         st.tx = st.txs.pop()
 
 
+def img_w(cw, s, iw, ih):
+    if is_auto(s.width):
+        if s.height.kind == 1:
+            return iw if ih == 0 else sat(s.height.v * iw // ih)
+        return iw
+    return px_of(s.width, cw)
+
+
+def img_h(cw, s, iw, ih):
+    if s.height.kind == 1:
+        return s.height.v
+    if is_auto(s.width) or iw == 0:
+        return ih
+    return sat(px_of(s.width, cw) * ih // iw)
+
+
 def layout(items, vw, root):
-    st = Rec(out=[], boxes=[], frames=[], txs=[], kinds=[], tx=root, skip=0, line=[], lw=0, sp=0, text=[], ws=0,
-             cur=Rec(depth=0, cx=0, cw=vw, cy=0, hset=False, ch=0, y=0, pm=0, style=root))
+    rt = ts_of(root, Ext())
+    st = Rec(out=[], boxes=[], frames=[], txs=[], kinds=[], tx=rt, skip=0, line=[], lw=0, sp=0, text=[], ws=0,
+             cur=Rec(cnt=0, depth=0, cx=0, cw=vw, cy=0, hset=False, ch=0, y=0, pm=0, style=rt))
     for i, it in enumerate(items):
         tag = it[0]
-        if tag == 'open':
+        if tag in ('open', 'openx'):
             if st.skip > 0:
                 st.skip = st.skip + 1 if st.skip < TOP else st.skip
             else:
-                open_el(i, st, it[1])
+                open_el(i, st, it[1], it[2] if tag == 'openx' else Ext())
         elif tag == 'close':
             if st.skip > 0:
                 st.skip -= 1
@@ -504,6 +592,10 @@ def layout(items, vw, root):
         elif tag == 'text':
             if st.skip == 0:
                 text_run(i, st, it[1])
+        elif tag == 'img':
+            if st.skip == 0:
+                cw = st.cur.cw
+                image_run(i, st, img_w(cw, it[1], it[2], it[3]), img_h(cw, it[1], it[2], it[3]), it[4])
         else:
             if st.skip == 0:
                 image_run(i, st, it[1], it[2], it[3])
@@ -514,110 +606,206 @@ def layout(items, vw, root):
 
 
 # ---------------------------------------------------------------- Paint
-def load_font():
+def load_glyphs():
     here = os.path.dirname(os.path.abspath(__file__))
-    src = open(os.path.join(here, '..', '..', 'gfx', 'src', 'font.rt')).read()
-    body = src[src.index('pub const FONT'):]
-    body = body[body.index('= [') + 3:body.index('];')]
-    vals = [int(v, 0) for v in re.findall(r'0x[0-9a-fA-F]+|\d+', re.sub(r'//[^\n]*', '', body))]
-    assert len(vals) == 1536, len(vals)
-    return vals
+    src = open(os.path.join(here, '..', '..', 'gfx', 'src', 'glyphs.rt')).read()
+    src = re.sub(r'//[^\n]*', '', src)
+    def arr(name):
+        body = src[src.index('pub const ' + name):]
+        body = body[body.index('= [') + 3:body.index('];')]
+        return [int(v, 0) for v in re.findall(r'0x[0-9a-fA-F]+|\d+', body)]
+    return arr('GLYPHS'), arr('RANGES')
 
 
-FONT = load_font()
+GLYPHS, RANGES = load_glyphs()
+BIAS = 2**34
 
 
-def clip(x, y, w, h, color, sy, sw, sh):
-    if x >= sw or w == 0 or h == 0 or y + h <= sy:
+def glyph_index(c):
+    for i in range(0, len(RANGES) - 2, 3):
+        a, n, g = RANGES[i], RANGES[i + 1], RANGES[i + 2]
+        if a <= c and c - a < n:
+            return g + (c - a)
+    return 95
+
+
+def char_pixel(c, gx, gy):
+    g = glyph_index(c)
+    glyph = GLYPHS[g] if g < len(GLYPHS) else 0
+    bits = (glyph >> (8 * (15 - gy))) % 256
+    return (bits >> (7 - gx)) % 2 == 1
+
+
+def console_glyph(c, s, bold, x):
+    w, h = 8 * s, 16 * s
+    alpha = [0] * (w * h)
+    for gy in range(16):
+        for gx in range(8):
+            if char_pixel(c, gx, gy) or (bold and gx > 0 and char_pixel(c, gx - 1, gy)):
+                for dy in range(s):
+                    for dx in range(s):
+                        alpha[(gy * s + dy) * w + gx * s + dx] = 255
+    return Rec(x=x, top=13 * s, w=w, h=h, alpha=alpha)
+
+
+def console_glyphs(key, p, text):
+    cps = utf8_decode(text)
+    s = scale_of(p)
+    bold = key // 2 % 2 == 1
+    out, x = [], 0
+    for c in cps:
+        if x >= 2**32:
+            break
+        out.append(console_glyph(c, s, bold, x))
+        x += 8 * s
+    return out
+
+
+def clip(bx, by, w, h, sw, sh):
+    ox = BIAS - bx if bx < BIAS else 0
+    oy = BIAS - by if by < BIAS else 0
+    if ox >= w or oy >= h:
         return None
-    x1 = sw if w > sw - x else x + w
-    y0 = y - sy if y > sy else 0
-    ye = y + h - sy
-    y1 = sh if ye > sh else ye
-    if y1 <= y0:
+    x0 = bx - BIAS if bx > BIAS else 0
+    y0 = by - BIAS if by > BIAS else 0
+    if x0 >= sw or y0 >= sh:
         return None
-    return (x, y0, x1 - x, y1 - y0, color & 0xFFFFFF)
+    x1 = min(x0 + (w - ox), sw)
+    y1 = min(y0 + (h - oy), sh)
+    return Rec(x=x0, y=y0, w=x1 - x0, h=y1 - y0, ox=ox, oy=oy)
 
 
-def font_bit(c, gx, gy):
-    g = c - 32 if 32 <= c <= 126 else 95
-    return (FONT[g * 16 + gy] >> (7 - gx)) % 2 == 1
+def shift(base, v):
+    if v >= 0:
+        return BIAS + base + min(v, 2**32)
+    return BIAS + base - min(-v, 2**32)
 
 
-def ink(c, gx, gy, bold):
-    return font_bit(c, gx, gy) or (bold and gx > 0 and font_bit(c, gx - 1, gy))
+def display_list(l, fonts, npics, sy, sw, sh):
+    ops, masks = [], []
 
-
-def display_list(l, sy, sw, sh):
-    out = []
-
-    def push(x, y, w, h, color):
-        r = clip(x, y, w, h, color, sy, sw, sh)
+    def push(kind, bx, by, w, h, color, m):
+        r = clip(bx, by, w, h, sw, sh)
         if r is not None:
-            out.append(r)
+            ops.append(Rec(kind=kind, x=r.x, y=r.y, w=r.w, h=r.h, color=color, m=m, ox=r.ox, oy=r.oy, fw=w, fh=h))
 
-    def glyph(c, x, y, s, bold, color):
-        for gy in range(16):
-            gx = 0
-            while gx < 8:
-                if ink(c, gx, gy, bold):
-                    e = gx + 1
-                    while e < 8 and ink(c, e, gy, bold):
-                        e += 1
-                    push(x + gx * s, y + gy * s, (e - gx) * s, s, color)
-                    gx = e
-                else:
-                    gx += 1
+    def glyph_ops(gs, x, base_y, color, ls):
+        c = (color % 16777216) | 0xFF000000
+        gs = list(gs)
+        while gs:
+            k = len(gs)
+            g = gs.pop()
+            o = min((k - 1) * ls, 2**32 - 1)
+            bx = shift(x + o, g.x)
+            top = max(-2**32, min(2**32, g.top))
+            by = shift(base_y, -top) - sy
+            push(1, bx, by, g.w, g.h, c, len(masks))
+            masks.append(g)
 
     for b in l.boxes:
         if b is None:
             b = Rec(x=0, y=0, w=0, h=0, bg=0, bt=0, br=0, bb=0, bl=0, bc=0)
+        x, y = BIAS + b.x, BIAS + b.y - sy
         if b.bg >> 24 != 0:
-            push(b.x, b.y, b.w, b.h, b.bg)
+            push(0, x, y, b.w, b.h, b.bg, 0)
         if b.bc >> 24 != 0:
-            push(b.x, b.y, b.w, b.bt, b.bc)
+            push(0, x, y, b.w, b.bt, b.bc, 0)
             bb = min(b.bb, b.h)
-            push(b.x, b.y + b.h - bb, b.w, bb, b.bc)
-            push(b.x, b.y, b.bl, b.h, b.bc)
+            push(0, x, y + b.h - bb, b.w, bb, b.bc, 0)
+            push(0, x, y, b.bl, b.h, b.bc, 0)
             br = min(b.br, b.w)
-            push(b.x + b.w - br, b.y, br, b.h, b.bc)
+            push(0, x + b.w - br, y, br, b.h, b.bc, 0)
     for f in l.frags:
-        s = min(4, f.scale)
+        x, y = f.x, f.y
+        visible = f.color >> 24 != 0
         if f.kind == 2:
-            k, p = 0, f.x
-            while k < f.len and p < 2**32:
-                if f.off < len(l.text) and k < len(l.text) - f.off:
-                    glyph(l.text[f.off + k], p, f.y, s, f.bold, f.color)
-                k += 1
-                p += 8 * s
+            if visible and f.off <= len(l.text) and f.len <= len(l.text) - f.off:
+                glyph_ops(fonts(f.key, f.px, l.text[f.off:f.off + f.len]), x, y + f.base, f.color, f.ls)
+                bx, by, h = BIAS + f.x, BIAS + f.y - sy, f.h
+                b = min(f.base, h)
+                t = h // 16 if h // 16 > 1 else 1
+                c = f.color | 0xFF000000
+                if f.deco & 1:
+                    push(0, bx, by + b + (h - b) // 3, f.w, t, c, 0)
+                if f.deco & 2:
+                    push(0, bx, by + b - b // 3, f.w, t, c, 0)
+                if f.deco & 4:
+                    push(0, bx, by, f.w, t, c, 0)
         elif f.kind == 3:
-            push(f.x, f.y, f.w, f.h, 0x606060)
-            if f.w > 2 and f.h > 2:
-                push(f.x + 1, f.y + 1, f.w - 2, f.h - 2, 0xC8C8C8)
-        elif f.kind == 4:
-            if f.num == 0:
-                push(f.x + 2 * s, f.y + 6 * s, 4 * s, 4 * s, f.color)
+            if not visible:
+                pass
+            elif f.img < npics:
+                push(2, BIAS + x, BIAS + y - sy, f.w, f.h, 0xFF000000, f.img)
             else:
-                p = f.x
-                if f.num >= 100:
-                    glyph(48 + (f.num // 100) % 10, p, f.y, s, f.bold, f.color)
-                    p += 8 * s
-                if f.num >= 10:
-                    glyph(48 + (f.num // 10) % 10, p, f.y, s, f.bold, f.color)
-                    p += 8 * s
-                glyph(48 + f.num % 10, p, f.y, s, f.bold, f.color)
-                p += 8 * s
-                glyph(46, p, f.y, s, f.bold, f.color)
-    return out
+                push(0, BIAS + x, BIAS + y - sy, f.w, f.h, 0x606060, 0)
+                if f.w > 2 and f.h > 2:
+                    push(0, BIAS + x + 1, BIAS + y + 1 - sy, f.w - 2, f.h - 2, 0xC8C8C8, 0)
+        elif f.kind == 4 and visible:
+            if f.num == 0:
+                side = min(f.base // 3 + 1, f.w)
+                top = y + f.base - f.base // 3
+                top = top - side // 2 if top > side // 2 else 0
+                push(0, BIAS + x + (f.w - side) // 2, BIAS + top - sy, side, side, f.color, 0)
+            else:
+                glyph_ops(fonts(f.key, f.px, mtext_paint(f.num)), x, y + f.base, f.color, 0)
+    return ops, masks
 
 
-def paint(l, sy, bg, sw, sh):
+def mtext_paint(n):
+    t = []
+    if n >= 100:
+        t.append(48 + n // 100 % 10)
+    if n >= 10:
+        t.append(48 + n // 10 % 10)
+    t.append(48 + n % 10)
+    t.append(46)
+    return t
+
+
+def blend1(s, d, a):
+    return (s * a + d * (255 - a) + 127) // 255
+
+
+def blend(c, a, old):
+    return (blend1(c // 65536 % 256, old // 65536 % 256, a) * 65536 + blend1(c // 256 % 256, old // 256 % 256, a) * 256
+            + blend1(c % 256, old % 256, a))
+
+
+def paint(l, fonts, pics, sy, bg, sw, sh):
     pix = [[bg & 0xFFFFFF] * sw for _ in range(sh)]
-    for (x, y, w, h, c) in display_list(l, sy, sw, sh):
-        for yy in range(y, min(y + h, sh)):
-            row = pix[yy]
-            for xx in range(x, min(x + w, sw)):
-                row[xx] = c
+    ops, masks = display_list(l, fonts, len(pics), sy, sw, sh)
+    for o in ops:
+        x1, y1 = min(o.x + o.w, sw), min(o.y + o.h, sh)
+        if o.kind == 0:
+            c = o.color % 16777216
+            for yy in range(o.y, y1):
+                row = pix[yy]
+                for xx in range(o.x, x1):
+                    row[xx] = c
+        elif o.kind == 1 and o.m < len(masks):
+            m = masks[o.m]
+            rgb, op = o.color % 16777216, o.color // 16777216
+            for yy in range(o.y, y1):
+                row = pix[yy]
+                r = yy - o.y + o.oy
+                for xx in range(o.x, x1):
+                    c = xx - o.x + o.ox
+                    j = r * m.w + c
+                    cov = m.alpha[j] if c < m.w and j < len(m.alpha) else 0
+                    a = cov * op // 255
+                    if a != 0:
+                        row[xx] = blend(rgb, a, row[xx])
+        elif o.kind == 2 and o.m < len(pics):
+            p = pics[o.m]
+            op = o.color // 16777216
+            for yy in range(o.y, y1):
+                row = pix[yy]
+                rr = 0 if o.fh == 0 else (yy - o.y + o.oy) * p.h // o.fh
+                for xx in range(o.x, x1):
+                    cc = 0 if o.fw == 0 else (xx - o.x + o.ox) * p.w // o.fw
+                    j = rr * p.w + cc
+                    v = p.px[j] if j < len(p.px) else 0
+                    row[xx] = blend(v % 16777216, (v // 16777216) * op // 255, row[xx])
     return pix
 
 
@@ -702,21 +890,54 @@ def random_style(g, display):
     s.border_box = g.pick(4) == 0
     if display == 4:
         s.list_style = g.pick(3)
-        s.list_number = g.pick(150)
+        s.list_number = 0 if g.pick(2) == 0 else g.pick(150)
     return s
+
+
+def random_ext(g, display):
+    e = Ext()
+    if g.pick(4) == 0:
+        e.decoration = g.pick(8)
+    if g.pick(5) == 0:
+        e.letter_spacing = g.pick(4)
+    if g.pick(5) == 0:
+        e.word_spacing = g.pick(10)
+    e.valign = g.pick(6)
+    if g.pick(10) == 0:
+        e.hidden = True
+    if display != 0 and g.pick(3) == 0:
+        e.text_indent = len_of(g, 40)
+    return e
+
+
+def random_image(g, items):
+    if g.pick(2) == 0:
+        w = g.pick(120) + 4
+        h = g.pick(60) + 4
+        items.append(('image', w, h, 1))
+    else:
+        s = Style(0)
+        s.width = len_of(g, 200)
+        if g.pick(2) == 0:
+            s.height = px(g.pick(80) + 4)
+        ident = g.pick(2)
+        iw = g.pick(40) + 1
+        ih = g.pick(30) + 1
+        items.append(('img', s, iw, ih, ident))
 
 
 def random_contents(g, items, depth):
     items.append(('text', words(g)))
     if g.pick(2) == 0:
-        items.append(('open', random_style(g, 0)))
+        s = random_style(g, 0)
+        items.append(('openx', s, random_ext(g, 0)))
         items.append(('text', words(g)))
+        if g.pick(3) == 0:
+            random_image(g, items)
         items.append(('close',))
         items.append(('text', words(g)))
     if g.pick(3) == 0:
-        w = g.pick(120) + 4
-        h = g.pick(60) + 4
-        items.append(('image', w, h, 1))
+        random_image(g, items)
     if g.pick(4) == 0:
         none = Style(0)
         none.display = 3
@@ -725,7 +946,8 @@ def random_contents(g, items, depth):
         items.append(('close',))
     if depth < 3 and g.pick(3) == 0:
         d = 4 if g.pick(3) == 0 else 1
-        items.append(('open', random_style(g, d)))
+        s = random_style(g, d)
+        items.append(('openx', s, random_ext(g, d)))
         random_contents(g, items, depth + 1)
         items.append(('close',))
         items.append(('text', words(g)))
@@ -743,7 +965,8 @@ def random_page(seed):
     k = 0
     while k < n and k < 10:
         d = 4 if g.pick(4) == 0 else 1
-        items.append(('open', random_style(g, d)))
+        s = random_style(g, d)
+        items.append(('openx', s, random_ext(g, d)))
         random_contents(g, items, 0)
         items.append(('close',))
         k += 1
@@ -751,6 +974,16 @@ def random_page(seed):
     return items
 
 
+def picture():
+    """The demo's 16 x 12 picture."""
+    px_ = []
+    for y in range(12):
+        for x in range(16):
+            a = 0x80 if (x + y) % 5 == 0 else 0xFF
+            px_.append(a * 16777216 + (x * 16) * 65536 + (y * 20) * 256 + 0x80)
+    return Rec(w=16, h=12, px=px_)
+
+
 def render_seed(seed, width=800, height=1000):
     l = layout(random_page(seed), width, Style(1))
-    return ppm(paint(l, 0, 0xFFFFFF, width, height)), l
+    return ppm(paint(l, console_glyphs, [picture()], 0, 0xFFFFFF, width, height)), l

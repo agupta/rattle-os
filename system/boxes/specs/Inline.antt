@@ -14,9 +14,10 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
-from Rattle.boxes.types use Style, Frag, Piece, Cur, St
-from Rattle.boxes.specs.Metrics use sat, top_px, scale_of, adv, ascent, descent, em, text_width
-from Rattle.boxes.specs.Width use sadd
+from Rattle.boxes.types use Style, Ext, TS, Frag, Piece, Cur, St
+from Rattle.boxes.specs.Metrics use sat, top_px, FM, key_of
+from Rattle.boxes.specs.Width use sadd, is_auto, px_of
+from Rattle.gfx.specs.Decode use utf8_decode
 
 -- WHITE SPACE. Space, tab, line feed, carriage return and form feed are white space; the other
 -- bytes are text. Modes (white-space): 0 normal, 1 pre, 2 nowrap, 3 pre-wrap, 4 pre-line.
@@ -41,46 +42,89 @@ abbrev pub nonspace : List ℕ → List ℕ
 nonspace [] = []
 nonspace (b ∷ rest) = cond (is_ws b) (nonspace rest) (b ∷ nonspace rest)
 
--- TEXT METRICS of a style: its scale; its line height (a line-height below the font's em height
--- counts as the em height, so glyphs never stick out of their line box); the part of it above
--- the baseline (ascent plus half the leading, rounded down) and below.
-abbrev pub tscale : Style → ℕ
-tscale t = scale_of t.font_size
+-- TEXT METRICS of a style (`TS`: the element's style with its font's metrics, `ts_of`). The em
+-- box is the ascent plus the descent; `normal` line height (line_height 0) is the em box plus the
+-- font's line gap; a line height below the em box counts as the em box, so glyph boxes never
+-- stick out of their line box. Half the leading goes above the ascent (rounded down), the rest
+-- below the descent.
+abbrev pub ts_of : FM → Style → Ext → TS
+ts_of fm s e = record {
+    s = s; e = e; asc = sat (fm.asc (key_of s.bold e) s.font_size); desc = sat (fm.desc (key_of s.bold e) s.font_size);
+    lgap = sat (fm.gap (key_of s.bold e) s.font_size);
+    spw = sat (fm.width (key_of s.bold e) s.font_size [ 32 ] + e.letter_spacing + e.word_spacing) }
 
-abbrev pub lh_of : Style → ℕ
-lh_of t = max t.line_height (em (tscale t))
+abbrev pub tkey : TS → ℕ
+tkey t = key_of t.s.bold t.e
 
-abbrev pub t_a : Style → ℕ
-t_a t = ascent (tscale t) + (lh_of t - em (tscale t)) / 2
+abbrev pub em_of : TS → ℕ
+em_of t = sat (t.asc + t.desc)
 
-abbrev pub t_d : Style → ℕ
+abbrev pub lh_of : TS → ℕ
+lh_of t = max (cond (eqb t.s.line_height 0) (sat (em_of t + t.lgap)) t.s.line_height) (em_of t)
+
+abbrev pub t_a : TS → ℕ
+t_a t = t.asc + (lh_of t - em_of t) / 2
+
+abbrev pub t_d : TS → ℕ
 t_d t = lh_of t - t_a t
 
 -- The space before a piece: with collapsing, one space's advance if white space came before it
 -- and the line is not empty, else none; without, every white space byte's advance.
-abbrev pub gap_of : Style → ℕ → Bool → ℕ
+abbrev pub gap_of : TS → ℕ → Bool → ℕ
 gap_of t sp empty =
-    cond (collapses t.white_space)
-        (cond (ltb 0 sp && not empty) (adv (tscale t) t.bold 32) 0)
-        (sat (sp * adv (tscale t) t.bold 32))
+    cond (collapses t.s.white_space)
+        (cond (ltb 0 sp && not empty) t.spw 0)
+        (sat (sp * t.spw))
 
 -- A soft wrap opportunity before a piece: white space came before it, in a mode that wraps.
-abbrev pub brk_of : Style → ℕ → Bool
-brk_of t sp = ltb 0 sp && wraps t.white_space
+abbrev pub brk_of : TS → ℕ → Bool
+brk_of t sp = ltb 0 sp && wraps t.s.white_space
 
--- PIECES. The word read so far (text from st.ws on), in the text style.
-abbrev pub word_piece : ℕ → St → Piece
-word_piece i st = record {
-    kind = 2; src = i; x = 0; w = text_width (tscale st.tx) st.tx.bold (drop st.ws st.text);
-    up = ascent (tscale st.tx); bh = em (tscale st.tx); a = t_a st.tx; dn = t_d st.tx;
-    brk = brk_of st.tx st.sp; scale = tscale st.tx; bold = st.tx.bold; color = st.tx.color; img = 0;
-    off = st.ws; len = length st.text - st.ws; num = 0 }
+-- PIECES. The word read so far (text from st.ws on), in the text style: as wide as the font
+-- set says the word is (measured whole) plus the letter-spacing after each of its characters,
+-- cut at top_px; its box the em box. Text of a visibility:hidden element is transparent.
+abbrev pub vis_color : TS → ℕ
+vis_color t = cond t.e.hidden 0 t.s.color
 
--- An image stands on the baseline; a soft wrap opportunity comes before it in a mode that wraps.
+abbrev pub word_piece : FM → ℕ → St → Piece
+word_piece fm i st = record {
+    kind = 2; src = i; x = 0;
+    w = sat (fm.width (tkey st.tx) st.tx.s.font_size (drop st.ws st.text) + st.tx.e.letter_spacing * length (utf8_decode (drop st.ws st.text)));
+    up = st.tx.asc; bh = em_of st.tx; a = t_a st.tx; dn = t_d st.tx;
+    brk = brk_of st.tx st.sp; key = tkey st.tx; px = st.tx.s.font_size; color = vis_color st.tx; img = 0;
+    off = st.ws; len = length st.text - st.ws; num = 0; deco = st.tx.e.decoration; ls = st.tx.e.letter_spacing }
+
+-- A CSS-sized image in a containing block cw wide, intrinsic size iw × ih: the used width and
+-- height (CSS 2.1 §10.3.2, §10.6.2 without min/max): a px or % width and a px height as given;
+-- one of them auto keeps the aspect ratio iw : ih (rounded down; the intrinsic size if that side
+-- is 0); both auto give iw × ih. A % height counts as auto.
+abbrev pub img_w : ℕ → Style → ℕ → ℕ → ℕ
+img_w cw s iw ih =
+    cond (is_auto s.width) (cond (eqb s.height.kind 1) (cond (eqb ih 0) iw (sat (s.height.v * iw / ih))) iw) (px_of s.width cw)
+
+abbrev pub img_h : ℕ → Style → ℕ → ℕ → ℕ
+img_h cw s iw ih =
+    cond (eqb s.height.kind 1) s.height.v (cond (is_auto s.width) ih (cond (eqb iw 0) ih (sat (px_of s.width cw * ih / iw))))
+
+-- An image h high is placed by the vertical-align of the innermost open element (its Ext's valign)
+-- through its distance up from its top to the baseline: baseline h; top the strut's top (t_a
+-- above the baseline); middle h/2 plus a quarter of the ascent (half the x-height, taken as half
+-- the ascent); bottom the strut's bottom (h - t_d); text-top the ascent; text-bottom h - descent
+-- (each rounded down, at least 0). A soft wrap opportunity comes before it in a mode that wraps.
+-- It is opaque (colour alpha 255) unless visibility:hidden.
+abbrev pub va_up : TS → ℕ → ℕ
+va_up t h =
+    cond (eqb t.e.valign 1) (t_a t)
+      (cond (eqb t.e.valign 2) (h / 2 + t.asc / 4)
+        (cond (eqb t.e.valign 3) (h - t_d t)
+          (cond (eqb t.e.valign 4) t.asc
+            (cond (eqb t.e.valign 5) (h - t.desc) h))))
+
 abbrev pub image_piece : ℕ → St → ℕ → ℕ → ℕ → Piece
 image_piece i st w h id = record {
-    kind = 3; src = i; x = 0; w = w; up = h; bh = h; a = h; dn = 0; brk = wraps st.tx.white_space;
-    scale = 0; bold = false; color = 0; img = id; off = 0; len = 0; num = 0 }
+    kind = 3; src = i; x = 0; w = w; up = sat (va_up st.tx h); bh = h; a = sat (va_up st.tx h); dn = h - sat (va_up st.tx h);
+    brk = wraps st.tx.s.white_space;
+    key = 0; px = 0; color = cond st.tx.e.hidden 0 4278190080; img = id; off = 0; len = 0; num = 0; deco = 0; ls = 0 }
 
 -- LINE BOXES. A line's height is the most any of its pieces, or the block's own font (the strut),
 -- needs above the baseline plus the most any needs below. Its top is the block's cursor plus the
@@ -106,8 +150,8 @@ l_d st l = foldl dmax_step (t_d st.cur.style) l
 
 abbrev pub l_off : St → List Piece → ℕ
 l_off st l =
-    cond (eqb st.cur.style.text_align 1) (st.cur.cw - foldl rmax_step 0 l)
-        (cond (eqb st.cur.style.text_align 2) ((st.cur.cw - foldl rmax_step 0 l) / 2) 0)
+    cond (eqb st.cur.style.s.text_align 1) (st.cur.cw - foldl rmax_step 0 l)
+        (cond (eqb st.cur.style.s.text_align 2) ((st.cur.cw - foldl rmax_step 0 l) / 2) 0)
 
 -- A piece placed: left edge base + x, top so that its baseline is the line's (top + A).
 abbrev pub piece_frag : ℕ → ℕ → ℕ → ℕ → Piece → Frag
@@ -117,7 +161,8 @@ piece_frag b y a d p = record {
     h = sadd (sadd y (a - p.up)) p.bh - sadd y (a - p.up);
     cx = sadd b p.x; cy = sadd y (a - p.up); cw = sadd (sadd b p.x) p.w - sadd b p.x;
     mx0 = sadd b p.x; mx1 = sadd (sadd b p.x) p.w; want = 0; brk = p.brk;
-    scale = p.scale; bold = p.bold; color = p.color; img = p.img; off = p.off; len = p.len; num = p.num }
+    key = p.key; px = p.px; base = p.up; color = p.color; img = p.img; off = p.off; len = p.len; num = p.num;
+    deco = p.deco; ls = p.ls }
 
 abbrev pub pfrags : ℕ → ℕ → ℕ → ℕ → List Piece → List Frag
 pfrags b y a d [] = []
@@ -128,7 +173,7 @@ line_frag_at st y a d = record {
     kind = 1; depth = st.cur.depth; src = 0; x = st.cur.cx; y = y; w = st.cur.cw;
     h = sadd y (a + d) - y;
     cx = st.cur.cx; cy = y; cw = st.cur.cw; mx0 = st.cur.cx; mx1 = sadd st.cur.cx st.cur.cw; want = 0;
-    brk = false; scale = 0; bold = false; color = 0; img = 0; off = 0; len = 0; num = 0 }
+    brk = false; key = 0; px = 0; base = 0; color = 0; img = 0; off = 0; len = 0; num = 0; deco = 0; ls = 0 }
 
 abbrev pub line_frag : St → List Piece → Frag
 line_frag st l = line_frag_at st (l_top st) (l_a st l) (l_d st l)
@@ -188,22 +233,22 @@ add_piece st p g =
             (cond (ltb 0 (lbk st.line)) (carry st p g (lbk st.line)) (append_at st p (sadd st.lw g))))
 
 -- READING TEXT. The word read so far ends at white space and at the end of a run.
-abbrev pub end_word : ℕ → St → St
-end_word i st =
+abbrev pub end_word : FM → ℕ → St → St
+end_word fm i st =
     cond (ltb st.ws (length st.text))
-        (record (add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0))) { ws = length st.text; sp = 0 })
+        (record (add_piece st (word_piece fm i st) (gap_of st.tx st.sp (eqb (length st.line) 0))) { ws = length st.text; sp = 0 })
         st
 
 abbrev pub ws_byte : St → ℕ → St
 ws_byte st b =
-    cond (eqb b 10 && keeps_nl st.tx.white_space) (record (emit st st.line) { sp = 0 })
-        (record st { sp = cond (collapses st.tx.white_space) 1 (sat (st.sp + 1)) })
+    cond (eqb b 10 && keeps_nl st.tx.s.white_space) (record (emit st st.line) { sp = 0 })
+        (record st { sp = cond (collapses st.tx.s.white_space) 1 (sat (st.sp + 1)) })
 
-abbrev pub byte_step : ℕ → St → ℕ → St
-byte_step i st b = cond (is_ws b) (ws_byte (end_word i st) b) (record st { text = st.text ++ [ b ] })
+abbrev pub byte_step : FM → ℕ → St → ℕ → St
+byte_step fm i st b = cond (is_ws b) (ws_byte (end_word fm i st) b) (record st { text = st.text ++ [ b ] })
 
-abbrev pub text_run : ℕ → St → List ℕ → St
-text_run i st t = end_word i (foldl (byte_step i) st t)
+abbrev pub text_run : FM → ℕ → St → List ℕ → St
+text_run fm i st t = end_word fm i (foldl (byte_step fm i) st t)
 
 abbrev pub image_run : ℕ → St → ℕ → ℕ → ℕ → St
 image_run i st w h id =
@@ -211,23 +256,27 @@ image_run i st w h id =
 
 -- A block boundary: the line being filled (if any) is emitted; white space before is dropped.
 abbrev pub bound : St → St
-bound st = record (cond (eqb (length st.line) 0) st (emit st st.line)) { sp = 0 }
+bound st = record (cond (eqb (length st.line) 0) st (emit st st.line)) { sp = 0; lw = 0 }
 
 -- LIST MARKERS (list-style-position inside): a list item with list_style 1 (disc) or 2 (decimal)
 -- starts its first line with a marker piece in its own text style, a space's gap before the next
--- piece. A decimal marker is its number's last three digits (at most) and a dot; a disc, one
--- character cell.
+-- piece. A decimal marker is its number's last three digits (at most) and a dot, as wide as the
+-- font set says that text is; a disc, a space's width.
 abbrev pub mdigits : ℕ → ℕ
 mdigits n = cond (ltb n 10) 1 (cond (ltb n 100) 2 3)
 
-abbrev pub marker_piece : ℕ → St → Style → Piece
-marker_piece i st s = record {
-    kind = 4; src = i; x = 0;
-    w = cond (eqb s.list_style 1) (adv (tscale st.tx) st.tx.bold 32) ((mdigits s.list_number + 1) * adv (tscale st.tx) st.tx.bold 32);
-    up = ascent (tscale st.tx); bh = em (tscale st.tx); a = t_a st.tx; dn = t_d st.tx;
-    brk = false; scale = tscale st.tx; bold = st.tx.bold; color = st.tx.color; img = 0; off = 0; len = 0;
-    num = cond (eqb s.list_style 1) 0 s.list_number }
+abbrev pub mtext : ℕ → List ℕ
+mtext n = cond (ltb n 10) [ 48 + n % 10, 46 ]
+    (cond (ltb n 100) [ 48 + n / 10 % 10, 48 + n % 10, 46 ] [ 48 + n / 100 % 10, 48 + n / 10 % 10, 48 + n % 10, 46 ])
 
-abbrev pub mark : ℕ → Style → St → St
-mark i s st = cond (eqb s.display 4 && (eqb s.list_style 1 || eqb s.list_style 2))
-    (record (add_piece st (marker_piece i st s) 0) { sp = 1 }) st
+abbrev pub marker_piece : FM → ℕ → St → Style → Piece
+marker_piece fm i st s = record {
+    kind = 4; src = i; x = 0;
+    w = cond (eqb s.list_style 1) st.tx.spw (sat (fm.width (tkey st.tx) st.tx.s.font_size (mtext s.list_number)));
+    up = st.tx.asc; bh = em_of st.tx; a = t_a st.tx; dn = t_d st.tx;
+    brk = false; key = tkey st.tx; px = st.tx.s.font_size; color = vis_color st.tx; img = 0; off = 0; len = 0;
+    num = cond (eqb s.list_style 1) 0 s.list_number; deco = 0; ls = 0 }
+
+abbrev pub mark : FM → ℕ → Style → St → St
+mark fm i s st = cond (eqb s.display 4 && (eqb s.list_style 1 || eqb s.list_style 2))
+    (record (add_piece st (marker_piece fm i st s) 0) { sp = 1 }) st

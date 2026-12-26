@@ -1,0 +1,178 @@
+//! TrueType faces as a font set (`specs/Fonts.antt`): the font interface over `font`'s parser,
+//! measure and rasteriser, with synthetic bold and oblique for keys that have no face of their own.
+
+use crate::font::{console_width, mulb, scale_of, Fonts};
+use crate::{GlyphMask, VMet};
+use crate::MAXC;
+use font::{bold_k, glyph_bitmap, glyph_id, measure, styled_advance64, styled_bitmap, zero_px, Face};
+
+ghost { from native.List use get_elem?, get_or };
+
+/// Faces and the keys they draw. `roles[k]` is 0 if key k has no face of its own, else 1 + the
+/// index of its face in `faces` (`specs.fpick` says which face draws a key without one).
+#[derive(Drop)]
+pub struct FontSet {
+    pub faces: Vec<Face>,
+    pub roles: Vec<usize>,
+}
+
+impl FontSet {
+    /// A set with no faces: every key is drawn with the console font.
+    pub fn new() -> FontSet {
+        let mut roles: Vec<usize> = Vec::new();
+        roles.extend_with_copies(0, 12);
+        FontSet { faces: Vec::new(), roles }
+    }
+
+    /// Adds `face` as the face of key `key` (`specs.key_of`: family × 4 + bold × 2 + italic).
+    pub fn add(&mut self, face: Face, key: u8) {
+        self.faces.push(face);
+        let k = key as usize;
+        if k < self.roles.len() {
+            self.roles[k] = self.faces.len();
+        }
+    }
+}
+
+fn try_slot(roles: &[usize], sl: usize, b: bool, o: bool, next: Option<(usize, bool, bool)>) -> Option<(usize, bool, bool)>
+    ensures { result ≡ specs.try_slot roles.now sl b o next }
+{
+    let r = if sl < roles.len() { roles[sl] } else { 0 };
+    if 0 < r { Some((r - 1, b, o)) } else { next }
+}
+
+/// The face that draws key `k` and the synthetic styles it needs (`specs.fpick`).
+fn pick(roles: &[usize], k: usize) -> Option<(usize, bool, bool)>
+    ensures { result ≡ specs.fpick roles.now k }
+{
+    let b = k / 2 % 2 == 1;
+    let i = k % 2 == 1;
+    let n7 = try_slot(roles, 0, b, i, None);
+    let n6 = try_slot(roles, k % 4 - k / 2 % 2 * 2, b, false, n7);
+    let n5 = try_slot(roles, k % 4 - k % 2, false, i, n6);
+    let n4 = try_slot(roles, k % 4, false, false, n5);
+    let n3 = try_slot(roles, k / 4 * 4, b, i, n4);
+    let n2 = try_slot(roles, k - k / 2 % 2 * 2, b, false, n3);
+    let n1 = try_slot(roles, k - k % 2, false, i, n2);
+    try_slot(roles, k, false, false, n1)
+}
+
+/// The width of `text` in face `f`, with synthetic bold if `b` (`specs.ff_width`).
+fn face_width(f: &Face, b: bool, px: u32, text: &[u8]) -> u32
+    ensures { result ≡ specs.ff_width f.now b px text.now }
+{
+    let m = measure(f, text, px) as u64;
+    let extra = if b {
+        let n = gfx::utf8::decode(text).len() as u64;
+        let n = if n < 4294967296 { n } else { 4294967296 };
+        bold_k(px) * n
+    } else {
+        0
+    };
+    let w = m + extra;
+    if w < MAXC { w as u32 } else { MAXC as u32 }
+}
+
+fn cap(v: u64) -> u32
+    ensures { result ≡ specs.sat v }
+{
+    if v < MAXC { v as u32 } else { MAXC as u32 }
+}
+
+impl Fonts for FontSet {
+    ghost fm = { λ fs. specs.fontset_fm fs.faces fs.roles };
+
+    fn width(&self, key: u8, px: u32, text: &[u8]) -> u32 {
+        match pick(self.roles.as_slice(), key as usize) {
+            None => console_width(px, text),
+            Some(p) => {
+                if p.0 < self.faces.len() {
+                    face_width(&self.faces[p.0], p.1, px, text)
+                } else {
+                    console_width(px, text)
+                }
+            }
+        }
+    }
+
+    fn vmet(&self, key: u8, px: u32) -> VMet {
+        match pick(self.roles.as_slice(), key as usize) {
+            None => {
+                let s = scale_of(px);
+                VMet { asc: 13 * s, desc: 3 * s, gap: 0 }
+            }
+            Some(p) => {
+                if p.0 < self.faces.len() {
+                    let f = &self.faces[p.0];
+                    VMet { asc: cap(font::ascent(f, px)), desc: cap(font::descent(f, px)), gap: cap(font::line_gap(f, px)) }
+                } else {
+                    let s = scale_of(px);
+                    VMet { asc: 13 * s, desc: 3 * s, gap: 0 }
+                }
+            }
+        }
+    }
+
+    fn glyphs(&self, key: u8, px: u32, text: &[u8]) -> Vec<GlyphMask> {
+        match pick(self.roles.as_slice(), key as usize) {
+            None => crate::font::Console::new().glyphs(key, px, text),
+            Some(p) => {
+                if p.0 < self.faces.len() {
+                    face_glyphs(&self.faces[p.0], p.1, p.2, px, text)
+                } else {
+                    crate::font::Console::new().glyphs(key, px, text)
+                }
+            }
+        }
+    }
+}
+
+/// The glyphs of `text` in face `f`: each code point's glyph (font's `glyph_bitmap`, or
+/// `styled_bitmap` with synthetic styles) at the pen, which starts at 0 and moves by each glyph's
+/// advance (`styled_advance64`) plus the kerning before the next, in 1/64 pixel, rounded to the
+/// nearest pixel.
+fn face_glyphs(f: &Face, b: bool, o: bool, px: u32, text: &[u8]) -> Vec<GlyphMask> {
+    let cps = gfx::utf8::decode(text);
+    let z = zero_px(f, px) as i64;
+    let mut out: Vec<GlyphMask> = Vec::new();
+    let mut pen: i64 = 0;
+    let mut prev: Option<u64> = None;
+    let mut i: usize = 0;
+    while i < cps.len() && pen < 274877906944 && pen > -274877906944 {
+        let g = glyph_id(f, cps[i]);
+        match prev {
+            None => {}
+            Some(q) => {
+                let k = font::kerning(f, q, g, px);
+                let k = if k > 65536 { 65536 } else if k < -65536 { -65536 } else { k };
+                pen = pen + k;
+            }
+        }
+        let x = (pen + 32) / 64;
+        if b || o {
+            match styled_bitmap(f, g, px, b, o) {
+                None => {}
+                Some(bm) => {
+                    if bm.w < 65536 && bm.h < 65536 && bm.x0 < 281474976710656 && bm.y0 < 281474976710656 {
+                        if bm.alpha.len() == mulb(bm.w as usize, bm.h as usize) {
+                            out.push(GlyphMask { x: x + (bm.x0 as i64 - z), top: bm.y0 as i64 - z, w: bm.w as u32, h: bm.h as u32, alpha: bm.alpha });
+                        }
+                    }
+                }
+            }
+        } else {
+            match glyph_bitmap(f, g, px) {
+                None => {}
+                Some(bm) => {
+                    if bm.h < 65536 {
+                        out.push(GlyphMask { x: x + (bm.x0 as i64 - z), top: bm.y0 as i64 - z, w: bm.w as u32, h: bm.h as u32, alpha: bm.alpha });
+                    }
+                }
+            }
+        }
+        pen = pen + styled_advance64(f, g, px, b) as i64;
+        prev = Some(g);
+        i += 1;
+    }
+    out
+}
