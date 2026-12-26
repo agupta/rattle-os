@@ -167,11 +167,169 @@ def eff(ca, ga, c):
 
 
 def shade_solid(color, alpha, c, d):
+    return shade(Shade(color=color, alpha=alpha), 0, 0, c, d)
+
+
+# ---------------------------------------------------------------- Paint.antt
+
+def pm1(s, a):
+    return (s * a + 127) // 255
+
+
+def blend(op, s, a, ta, c, d, da):
+    S = pm1(s, a)
+    if op == 1:
+        v = (pm1(s, ta) * c + d * sub(255, c) + 127) // 255
+    elif op == 2:
+        v = (d * 255 + S * sub(255, da) + 127) // 255
+    elif op == 3:
+        v = (S * sub(255, da) + d * sub(255, a) + S * d + 127) // 255
+    elif op == 4:
+        v = sub(S * 255 + d * 255, S * d) + 127
+        v = v // 255
+    elif op == 5:
+        v = S + d
+    else:
+        v = over(s, a, d)
+    return min(v, 255)
+
+
+def put(op, s, ga, c, d):
+    a = eff(ch(s, 3), ga, c)
+    ta = eff(ch(s, 3), ga, 255)
+    da = ch(d, 3)
+    return pack(*[blend(op, 255 if k == 3 else ch(s, k), a, ta, c, ch(d, k), da) for k in (3, 2, 1, 0)])
+
+
+def lerp(u, v, w):
+    return (u * (65536 - w) + v * w + 32768) // 65536
+
+
+def mix(a, b, t):
+    span = sub(b[0], a[0])
+    w = 0 if span == 0 else min(sub(t, a[0]) * 65536 // span, 65536)
+    return pack(*[lerp(ch(a[1], k), ch(b[1], k), w) for k in (3, 2, 1, 0)])
+
+
+def stops_at(ss, t):
+    """ss: list of (off, color)."""
+    if not ss:
+        return 0
+    if t <= ss[0][0]:
+        return ss[0][1]
+    a = ss[0]
+    for b in ss[1:]:
+        if t <= b[0]:
+            return mix(a, b, t)
+        a = b
+    return a[1]
+
+
+def centre(i):
+    return 256 * (ZC + i) + 128
+
+
+def lin_t(x0, y0, x1, y1, qx, qy):
+    L = absdiff(x1, x0) ** 2 + absdiff(y1, y0) ** 2
+    if L == 0:
+        return 0
+    P = qx * x1 + x0 * x0 + qy * y1 + y0 * y0
+    N = qx * x0 + x0 * x1 + qy * y0 + y0 * y1
+    return min(sub(P, N) * 65536 // L, 65536)
+
+
+def isqrt(n):
+    r, b = 0, 17179869184
+    for _ in range(35):
+        if (r + b) * (r + b) <= n:
+            r += b
+        b //= 2
+    return r
+
+
+def rad_t(x0, y0, r0, r1, qx, qy):
+    d = isqrt(absdiff(qx, x0) ** 2 + absdiff(qy, y0) ** 2)
+    if r0 < r1:
+        return min(sub(d, r0) * 65536 // (r1 - r0), 65536)
+    if r1 < r0:
+        return min(sub(r0, d) * 65536 // (r0 - r1), 65536)
+    return 0 if d < r0 else 65536
+
+
+def wrap(q, W):
+    return (q % W + W - Z % W) % W
+
+
+def axis(q, n, rep, smooth):
+    m = min(n, 65536)
+    if m == 0:
+        return (0, 0, 0, False)
+    W = 256 * m
+    if rep:
+        u = wrap(q, W)
+        if smooth:
+            us = (u + W - 128) % W
+            return (us // 256, (us // 256 + 1) % m, us % 256, True)
+        return (u // 256, u // 256, 0, True)
+    ok = Z <= q and sub(q, Z) < W
+    if smooth:
+        us = sub(sub(q, Z), 128)
+        return (min(us // 256, m - 1), min(us // 256 + 1, m - 1), us % 256, ok)
+    i = min(sub(q, Z) // 256, m - 1)
+    return (i, i, 0, ok)
+
+
+def bil(c00, c10, c01, c11, fx, fy):
+    return min((c00 * (256 - fx) * (256 - fy) + c10 * fx * (256 - fy) + c01 * (256 - fx) * fy + c11 * fx * fy + 32768) // 65536, 255)
+
+
+def texel(img, w, i, j):
+    k = j * w + i
+    return img[k] if k < len(img) else 0
+
+
+def unpm(v, a):
+    return 0 if a == 0 else min((v * 255 + a // 2) // a, 255)
+
+
+def sample(sh, q):
+    w = min(sh.iw, 65536)
+    ax = axis(q[0], sh.iw, sh.rx, sh.smooth)
+    ay = axis(q[1], sh.ih, sh.ry, sh.smooth)
+    if not (ax[3] and ay[3]):
+        return 0
+    def bk(dv):
+        g = lambda i, j: texel(sh.img, w, i, j) // dv % 256
+        return bil(g(ax[0], ay[0]), g(ax[1], ay[0]), g(ax[0], ay[1]), g(ax[1], ay[1]), ax[2], ay[2])
+    a = bk(16777216)
+    return pack(a, unpm(bk(65536), a), unpm(bk(256), a), unpm(bk(1), a))
+
+
+class Shade:
+    def __init__(self, kind=0, color=0, alpha=255, op=0, inv=None, x0=0, y0=0, x1=0, y1=0, r0=0, r1=0,
+                 stops=(), img=(), iw=0, ih=0, rx=False, ry=False, smooth=False):
+        self.kind, self.color, self.alpha, self.op = kind, color, alpha, op
+        self.inv = inv if inv is not None else IDENTITY
+        self.x0, self.y0, self.x1, self.y1, self.r0, self.r1 = x0, y0, x1, y1, r0, r1
+        self.stops, self.img, self.iw, self.ih = list(stops), list(img), iw, ih
+        self.rx, self.ry, self.smooth = rx, ry, smooth
+
+
+def src_at(sh, q):
+    if sh.kind == 1:
+        return stops_at(sh.stops, lin_t(min(sh.x0, LIM), min(sh.y0, LIM), min(sh.x1, LIM), min(sh.y1, LIM), q[0], q[1]))
+    if sh.kind == 2:
+        return stops_at(sh.stops, rad_t(min(sh.x0, LIM), min(sh.y0, LIM), min(sh.r0, LIM), min(sh.r1, LIM), q[0], q[1]))
+    if sh.kind == 3:
+        return sample(sh, q)
+    return sh.color
+
+
+def shade(sh, i, j, c, d):
     if c == 0:
         return d
-    a = eff(ch(color, 3), alpha, c)
-    return pack(over(255, a, ch(d, 3)), over(ch(color, 2), a, ch(d, 2)), over(ch(color, 1), a, ch(d, 1)),
-                over(ch(color, 0), a, ch(d, 0)))
+    q = apply(sh.inv, centre(i), centre(j))
+    return put(sh.op, src_at(sh, q), min(sh.alpha, 255), min(c, 255), d)
 
 
 def clipc(m, w, i, j, c):

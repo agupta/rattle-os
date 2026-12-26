@@ -23,6 +23,29 @@ def coord(r, lo, hi):
     return Z + r.randint(int(lo * 256), int(hi * 256))
 
 
+def paint(r, w, h):
+    kind = r.choice([0, 0, 1, 2, 3])
+    op = r.choice([0, 0, 0, 1, 2, 3, 4, 5, r.randint(6, 9)])
+    out = []
+    if r.random() < 0.3:
+        out.append('N %d %d %d %d %d %d' % (K + r.randint(-131072, 131072), K + r.randint(-131072, 131072), K + r.randint(-131072, 131072),
+                                          K + r.randint(-131072, 131072), coord(r, -5, w + 5), coord(r, -5, h + 5)))
+    else:
+        out.append('N %d %d %d %d %d %d' % V.IDENTITY)
+    out.append('X')
+    off = 0
+    for _ in range(r.randint(0, 4)):
+        off = min(65536, off + r.randint(0, 40000))
+        out.append('T %d %d' % (off, r.getrandbits(32)))
+    if kind == 3:
+        out.append('I %d %d %d' % (r.randint(0, 9), r.randint(0, 9), r.getrandbits(31)))
+    out.append('S %d %d %d %d %d %d %d %d %d %d %d %d %d' % (
+        kind, r.getrandbits(32), r.choice([255, 255, r.randint(0, 300)]), op,
+        coord(r, -5, w + 5), coord(r, -5, h + 5), coord(r, -5, w + 5), coord(r, -5, h + 5),
+        r.randint(0, 20 * 256), r.randint(0, 20 * 256), r.randint(0, 1), r.randint(0, 1), r.randint(0, 1)))
+    return out
+
+
 def scene(r):
     w, h = r.randint(8, 48), r.randint(8, 40)
     out = ['C %d %d' % (w, h)]
@@ -65,8 +88,8 @@ def scene(r):
                 out.append('e %d %d %d %d %d %d %d %d' % (coord(r, 0, w), coord(r, 0, h), r.randint(0, 30 * 256), r.randint(0, 30 * 256),
                                                          K + r.randint(-411775, 411775), K + r.randint(-900000, 900000), K + r.randint(-900000, 900000), r.randint(0, 1)))
         cx, cy = r.randint(0, w // 2), r.randint(0, h // 2)
-        out.append('F %d %d %d %d %d %d %d' % (r.randint(0, 1), r.getrandbits(32), r.choice([255, 255, r.randint(0, 300)]),
-                                                cx, cy, r.randint(0, w + 5), r.randint(0, h + 5)))
+        out += paint(r, w, h)
+        out.append('F %d %d %d %d %d' % (r.randint(0, 1), cx, cy, r.randint(0, w + 5), r.randint(0, h + 5)))
     return '\n'.join(out) + '\n'
 
 

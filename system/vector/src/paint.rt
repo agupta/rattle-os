@@ -1,0 +1,351 @@
+//! Paints and compositing (`specs/Paint.antt`).
+
+use crate::geom::apply;
+use crate::{Ax, Pt, Shade, Stop};
+
+const Z: u64 = 4294967296;
+const ZC: u64 = 16777216;
+const LIM: u64 = 8589934592;
+
+fn min2(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// `a - b` on ℕ (0 if b > a).
+fn subn(a: u64, b: u64) -> u64
+    ensures { result ≡ a - b }
+{
+    if a > b { a - b } else { 0 }
+}
+
+fn absdiff(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.absdiff a b }
+{
+    if a > b { a - b } else { b - a }
+}
+
+/// `specs.over`.
+fn over(s: u64, a: u64, d: u64) -> u64
+    requires { (s ≤ 255) × (a ≤ 255) × (d ≤ 255) }
+    ensures { result ≡ specs.over s a d }
+    ensures small { result ≤ 255 }
+{
+    (s * a + d * (255 - a) + 127) / 255
+}
+
+/// `specs.eff`.
+fn eff(ca: u64, ga: u64, c: u64) -> u64
+    requires { (ca ≤ 255) × (ga ≤ 255) × (c ≤ 255) }
+    ensures { result ≡ specs.eff ca ga c }
+    ensures small { result ≤ 255 }
+{
+    min2((ca * ga * c + 32512) / 65025, 255)
+}
+
+/// `specs.pm1`.
+fn pm1(s: u64, a: u64) -> u64
+    requires { (s ≤ 255) × (a ≤ 255) }
+    ensures { result ≡ specs.pm1 s a }
+    ensures small { result ≤ 255 }
+{
+    (s * a + 127) / 255
+}
+
+/// One channel through the operator `op` (`specs.blend`).
+fn blend(op: u32, s: u64, a: u64, ta: u64, c: u64, d: u64, da: u64) -> u64
+    requires { (s ≤ 255) × (a ≤ 255) × (ta ≤ 255) × (c ≤ 255) × (d ≤ 255) × (da ≤ 255) }
+    ensures { result ≡ specs.blend op s a ta c d da }
+    ensures small { result ≤ 255 }
+{
+    let v = if op == 1 {
+        (pm1(s, ta) * c + d * (255 - c) + 127) / 255
+    } else if op == 2 {
+        (d * 255 + pm1(s, a) * (255 - da) + 127) / 255
+    } else if op == 3 {
+        let p = pm1(s, a);
+        (p * (255 - da) + d * (255 - a) + p * d + 127) / 255
+    } else if op == 4 {
+        let p = pm1(s, a);
+        (p * 255 + d * 255 - p * d + 127) / 255
+    } else if op == 5 {
+        pm1(s, a) + d
+    } else {
+        over(s, a, d)
+    };
+    min2(v, 255)
+}
+
+/// The source colour `s` at global alpha `ga` and coverage `c` combined with the old pixel `d`
+/// (`specs.put`).
+fn put(op: u32, s: u32, ga: u64, c: u64, d: u32) -> u32
+    requires { (ga ≤ 255) × (c ≤ 255) }
+    ensures { result ≡ specs.put op s ga c d }
+{
+    let sv = s as u64;
+    let dv = d as u64;
+    let sa = sv / 16777216 % 256;
+    let a = eff(sa, ga, c);
+    let ta = eff(sa, ga, 255);
+    let da = dv / 16777216 % 256;
+    let na = blend(op, 255, a, ta, c, da, da);
+    let nr = blend(op, sv / 65536 % 256, a, ta, c, dv / 65536 % 256, da);
+    let ng = blend(op, sv / 256 % 256, a, ta, c, dv / 256 % 256, da);
+    let nb = blend(op, sv % 256, a, ta, c, dv % 256, da);
+    (na * 16777216 + nr * 65536 + ng * 256 + nb) as u32
+}
+
+/// `specs.lerp`.
+fn lerp(u: u64, v: u64, w: u64) -> u64
+    requires { (u ≤ 255) × (v ≤ 255) × (w ≤ 65536) }
+    ensures { result ≡ specs.lerp u v w }
+    ensures small { result ≤ 255 }
+{
+    (u * (65536 - w) + v * w + 32768) / 65536
+}
+
+/// `specs.mix`.
+fn mix(a: Stop, b: Stop, t: u64) -> u32
+    requires { t ≤ 65536 }
+    ensures { result ≡ specs.mix a b t }
+{
+    let span = subn(b.off, a.off);
+    let w = if span == 0 { 0 } else { min2((subn(t, a.off) as u128 * 65536 / span as u128) as u64, 65536) };
+    let ac = a.color as u64;
+    let bc = b.color as u64;
+    let na = lerp(ac / 16777216 % 256, bc / 16777216 % 256, w);
+    let nr = lerp(ac / 65536 % 256, bc / 65536 % 256, w);
+    let ng = lerp(ac / 256 % 256, bc / 256 % 256, w);
+    let nb = lerp(ac % 256, bc % 256, w);
+    (na * 16777216 + nr * 65536 + ng * 256 + nb) as u32
+}
+
+/// The colour of the stops at `t` (`specs.stops_at`).
+fn stops_at(ss: &[Stop], t: u64) -> u32
+    requires { t ≤ 65536 }
+    ensures { result ≡ specs.stops_at ss.now t }
+{
+    let n = ss.len();
+    if n == 0 {
+        return 0;
+    }
+    let first = ss[0];
+    if t <= first.off {
+        return first.color;
+    }
+    let mut a = first;
+    let mut k: usize = 1;
+    while k < n {
+        let b = ss[k];
+        if t <= b.off {
+            return mix(a, b, t);
+        }
+        a = b;
+        k += 1;
+    }
+    a.color
+}
+
+/// a · b, for a, b ≤ 2^33.
+fn mul33(a: u64, b: u64) -> u128
+    requires { (a ≤ 8589934592) × (b ≤ 8589934592) }
+    ensures { result ≡ a * b }
+    ensures small { result ≤ 73786976294838206464 }
+{
+    a as u128 * b as u128
+}
+
+/// `specs.lin_t`.
+fn lin_t(x0: u64, y0: u64, x1: u64, y1: u64, qx: u64, qy: u64) -> u64
+    requires { (x0 ≤ 8589934592) × (y0 ≤ 8589934592) × (x1 ≤ 8589934592) × (y1 ≤ 8589934592) × (qx ≤ 8589934592) × (qy ≤ 8589934592) }
+    ensures { result ≡ specs.lin_t x0 y0 x1 y1 qx qy }
+    ensures small { result ≤ 65536 }
+{
+    let dx = absdiff(x1, x0) as u128;
+    let dy = absdiff(y1, y0) as u128;
+    let l = dx * dx + dy * dy;
+    if l == 0 {
+        return 0;
+    }
+    let p = mul33(qx, x1) + mul33(x0, x0) + mul33(qy, y1) + mul33(y0, y0);
+    let m = mul33(qx, x0) + mul33(x0, x1) + mul33(qy, y0) + mul33(y0, y1);
+    let dot = if p > m { p - m } else { 0 };
+    let t = dot * 65536 / l;
+    if t < 65536 { t as u64 } else { 65536 }
+}
+
+/// `specs.isqrt`, for n < 2^70.
+fn isqrt(n: u128) -> u64
+    ensures { result ≡ specs.isqrt n }
+{
+    let mut r: u64 = 0;
+    let mut b: u64 = 17179869184;
+    let mut f: u64 = 35;
+    while f > 0 {
+        let s = r + b;
+        if s as u128 * s as u128 <= n {
+            r = s;
+        }
+        b = b / 2;
+        f -= 1;
+    }
+    r
+}
+
+/// `specs.rad_t`.
+fn rad_t(x0: u64, y0: u64, r0: u64, r1: u64, qx: u64, qy: u64) -> u64
+    requires { (x0 ≤ 8589934592) × (y0 ≤ 8589934592) × (r0 ≤ 8589934592) × (r1 ≤ 8589934592) × (qx ≤ 8589934592) × (qy ≤ 8589934592) }
+    ensures { result ≡ specs.rad_t x0 y0 r0 r1 qx qy }
+    ensures small { result ≤ 65536 }
+{
+    let dx = absdiff(qx, x0) as u128;
+    let dy = absdiff(qy, y0) as u128;
+    let d = isqrt(dx * dx + dy * dy);
+    if r0 < r1 {
+        min2((subn(d, r0) as u128 * 65536 / (r1 - r0) as u128) as u64, 65536)
+    } else if r1 < r0 {
+        min2((subn(r0, d) as u128 * 65536 / (r0 - r1) as u128) as u64, 65536)
+    } else if d < r0 {
+        0
+    } else {
+        65536
+    }
+}
+
+/// `specs.wrap`.
+fn wrap(q: u64, w: u64) -> u64
+    requires { (0 < w) × (w ≤ 16777216) }
+    ensures { result ≡ specs.wrap q w }
+    ensures small { result < w }
+{
+    (q % w + w - Z % w) % w
+}
+
+/// `specs.axis`.
+fn axis(q: u64, n: u64, rep: bool, smooth: bool) -> Ax
+    ensures { result ≡ specs.axis q n rep smooth }
+    ensures small { (result.f ≤ 255) × (result.i0 ≤ 4294967296) × (result.i1 ≤ 4294967296) }
+{
+    let m = min2(n, 65536);
+    if m == 0 {
+        return Ax { i0: 0, i1: 0, f: 0, ok: false };
+    }
+    let w = 256 * m;
+    if rep {
+        let u = wrap(q, w);
+        if smooth {
+            let us = (u + w - 128) % w;
+            Ax { i0: us / 256, i1: (us / 256 + 1) % m, f: us % 256, ok: true }
+        } else {
+            Ax { i0: u / 256, i1: u / 256, f: 0, ok: true }
+        }
+    } else {
+        let ok = Z <= q && subn(q, Z) < w;
+        if smooth {
+            let us = subn(subn(q, Z), 128);
+            Ax { i0: min2(us / 256, m - 1), i1: min2(us / 256 + 1, m - 1), f: us % 256, ok: ok }
+        } else {
+            Ax { i0: min2(subn(q, Z) / 256, m - 1), i1: min2(subn(q, Z) / 256, m - 1), f: 0, ok: ok }
+        }
+    }
+}
+
+/// `specs.texel`.
+fn texel(img: &[u32], w: u64, i: u64, j: u64) -> u64
+    requires { (w ≤ 65536) × (i ≤ 4294967296) × (j ≤ 4294967296) }
+    ensures { result ≡ specs.texel img.now w i j }
+{
+    let k = j * w + i;
+    if k < img.len() as u64 { img[k as usize] as u64 } else { 0 }
+}
+
+/// `specs.bil`.
+fn bil(c00: u64, c10: u64, c01: u64, c11: u64, fx: u64, fy: u64) -> u64
+    requires { (c00 ≤ 255) × (c10 ≤ 255) × (c01 ≤ 255) × (c11 ≤ 255) × (fx ≤ 255) × (fy ≤ 255) }
+    ensures { result ≡ specs.bil c00 c10 c01 c11 fx fy }
+    ensures small { result ≤ 255 }
+{
+    let p0 = c00 * (256 - fx);
+    let p1 = c10 * fx;
+    let p2 = c01 * (256 - fx);
+    let p3 = c11 * fx;
+    prove! { (p0 ≤ 65280) × (p1 ≤ 65280) × (p2 ≤ 65280) × (p3 ≤ 65280) };
+    let q0 = p0 * (256 - fy);
+    let q1 = p1 * (256 - fy);
+    let q2 = p2 * fy;
+    let q3 = p3 * fy;
+    prove! { (q0 ≤ 16711680) × (q1 ≤ 16711680) × (q2 ≤ 16711680) × (q3 ≤ 16711680) };
+    min2((q0 + q1 + q2 + q3 + 32768) / 65536, 255)
+}
+
+/// `specs.bilk`.
+fn bilk(img: &[u32], w: u64, ax: Ax, ay: Ax, dv: u64) -> u64
+    requires {
+        (w ≤ 65536) × (0 < dv) × (ax.f ≤ 255) × (ay.f ≤ 255) × (ax.i0 ≤ 4294967296) × (ax.i1 ≤ 4294967296)
+          × (ay.i0 ≤ 4294967296) × (ay.i1 ≤ 4294967296)
+    }
+    ensures { result ≡ specs.bilk img.now w ax ay dv }
+    ensures small { result ≤ 255 }
+{
+    bil(texel(img, w, ax.i0, ay.i0) / dv % 256, texel(img, w, ax.i1, ay.i0) / dv % 256,
+        texel(img, w, ax.i0, ay.i1) / dv % 256, texel(img, w, ax.i1, ay.i1) / dv % 256, ax.f, ay.f)
+}
+
+/// `specs.unpm`.
+fn unpm(v: u64, a: u64) -> u64
+    requires { v ≤ 255 }
+    ensures { result ≡ specs.unpm v a }
+    ensures small { result ≤ 255 }
+{
+    if a == 0 { 0 } else { min2((v * 255 + a / 2) / a, 255) }
+}
+
+/// The pattern's colour at `q` (`specs.sample`).
+fn sample(sh: &Shade, q: Pt) -> u32
+    ensures { result ≡ specs.sample sh.now q }
+{
+    let w = min2(sh.iw, 65536);
+    let ax = axis(q.x, sh.iw, sh.rx, sh.smooth);
+    let ay = axis(q.y, sh.ih, sh.ry, sh.smooth);
+    if !(ax.ok && ay.ok) {
+        return 0;
+    }
+    let img = sh.img.as_slice();
+    let a = bilk(img, w, ax, ay, 16777216);
+    let r = unpm(bilk(img, w, ax, ay, 65536), a);
+    let g = unpm(bilk(img, w, ax, ay, 256), a);
+    let b = unpm(bilk(img, w, ax, ay, 1), a);
+    (a * 16777216 + r * 65536 + g * 256 + b) as u32
+}
+
+/// The source colour at paint-space point `q` (`specs.src_at`).
+fn src_at(sh: &Shade, q: Pt) -> u32
+    requires { (q.x ≤ 8589934592) × (q.y ≤ 8589934592) }
+    ensures { result ≡ specs.src_at sh.now q }
+{
+    if sh.kind == 1 {
+        stops_at(sh.stops.as_slice(), lin_t(min2(sh.x0, LIM), min2(sh.y0, LIM), min2(sh.x1, LIM), min2(sh.y1, LIM), q.x, q.y))
+    } else if sh.kind == 2 {
+        stops_at(sh.stops.as_slice(), rad_t(min2(sh.x0, LIM), min2(sh.y0, LIM), min2(sh.r0, LIM), min2(sh.r1, LIM), q.x, q.y))
+    } else if sh.kind == 3 {
+        sample(sh, q)
+    } else {
+        sh.color
+    }
+}
+
+/// The new pixel (i, j) at coverage `c` over the old pixel `d` (`specs.shade`).
+pub fn shade(sh: &Shade, i: usize, j: usize, c: u32, d: u32) -> u32
+    requires { (i < 16777216) × (j < 16777216) }
+    ensures { result ≡ specs.shade sh.now i j c d }
+{
+    if c == 0 {
+        return d;
+    }
+    let ci = 256 * (ZC + i as u64) + 128;
+    let cj = 256 * (ZC + j as u64) + 128;
+    let q = apply(&sh.inv, ci, cj);
+    let s = src_at(sh, q);
+    put(sh.op, s, min2(sh.alpha as u64, 255), min2(c as u64, 255), d)
+}

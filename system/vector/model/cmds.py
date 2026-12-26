@@ -12,14 +12,29 @@ One command per line: a letter, then decimal numbers (all biased as the specs sa
   o x y w h r                roundRect with one radius (r unbiased)
   a cx cy r a0 a1 ccw        arc (angles 16.16 radians biased by K)
   e cx cy rx ry rot a0 a1 ccw  ellipse
-  F nz color alpha cx cy cw ch   fill the path (solid colour 0xAARRGGBB, global alpha, clip rect)
+  S kind color alpha op x0 y0 x1 y1 r0 r1 rx ry smooth   set the shade's fields (Shade in src/lib.rt)
+  N a b c d e f              set the shade's matrix (device to paint space)
+  X | T off color            clear the stops | add a stop
+  I iw ih seed               the pattern image: iw × ih (cut to 255 each for the pixels) from `noise`
+  F nz cx cy cw ch           fill the path with the shade, inside the clip rect
 """
 import struct
 import vector as V
 
 
+def noise(n, seed):
+    out = []
+    v = seed % 2147483648
+    for _ in range(min(n, 65536)):
+        v = (v * 1103515245 + 12345) % 2147483648
+        a = v // 65536 % 256
+        out.append(a * 16777216 + (v % (a + 1)) * 65536 + (v // 7 % (a + 1)) * 256 + v // 131 % (a + 1))
+    return out
+
+
 def run(text):
     pm = V.Pixmap(1, 1)
+    sh = V.Shade(color=0xff000000)
     m = V.IDENTITY
     p = V.Path()
     for line in text.split('\n'):
@@ -52,11 +67,22 @@ def run(text):
             p.arc(m, a(1), a(2), a(3), a(4), a(5), a(6) != 0)
         elif op == 'e':
             p.ellipse(m, a(1), a(2), a(3), a(4), a(5), a(6), a(7), a(8) != 0)
+        elif op == 'S':
+            sh.kind, sh.color, sh.alpha, sh.op = [a(k) % 2 ** 32 for k in (1, 2, 3, 4)]
+            sh.x0, sh.y0, sh.x1, sh.y1, sh.r0, sh.r1 = [a(k) for k in range(5, 11)]
+            sh.rx, sh.ry, sh.smooth = a(11) != 0, a(12) != 0, a(13) != 0
+        elif op == 'N':
+            sh.inv = tuple(w[:6])
+        elif op == 'X':
+            sh.stops = []
+        elif op == 'T':
+            sh.stops.append((a(1), a(2) % 2 ** 32))
+        elif op == 'I':
+            sh.iw, sh.ih = a(1) % 65536, a(2) % 65536
+            sh.img = noise(a(1) % 256 * (a(2) % 256), a(3))
         elif op == 'F':
             es = V.fill_edges(p.pts)
-            color, alpha = a(2) % 2 ** 32, a(3) % 2 ** 32
-            V.fill(pm, es, a(1) != 0, (a(4), a(5), a(6), a(7)), [],
-                   lambda i, j, c, d: V.shade_solid(color, alpha, c, d))
+            V.fill(pm, es, a(1) != 0, (a(2), a(3), a(4), a(5)), [], lambda i, j, c, d: V.shade(sh, i, j, c, d))
     return pm
 
 
