@@ -9,6 +9,9 @@
 // timers; it prints the tree with every tag, `--- log` and the log. The DOM here is written
 // from the DOM standard's behaviour for the members dom binds, with dom's documented
 // deviations (README: "Binding to scripts") copied where a page could see them.
+// (Wave 41) Promise jobs run as a browser runs them: the context has its own microtask queue
+// (`microtaskMode: 'afterEvaluate'`), drained after each script and, by `checkpoint`, after each
+// listener and each timer, as dom's engine drains its queue after each entry.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -458,10 +461,15 @@ const ctx = vm.createContext({
   setInterval: (f, ms) => addTimer(f, ms, true),
   clearTimeout: (id) => clearTimer(id),
   clearInterval: (id) => clearTimer(id),
-});
+}, { microtaskMode: 'afterEvaluate' });
+// queueMicrotask is node's, not the language's: one job in the context's own queue.
+vm.runInContext('globalThis.queueMicrotask = function (f) { Promise.resolve().then(function () { f(); }); };', ctx);
+// The microtask checkpoint after a callback: an evaluation in the context drains its queue.
+function checkpoint() { vm.runInContext('', ctx); }
 
 function call(f) {
   try { f(event); } catch (e) { /* reported by dom as an error line; not compared */ }
+  checkpoint();
 }
 // (Wave 35) Capture phase from window down to the parent, then the target's capture and other
 // listeners, then bubbling; the listeners of this type when it starts.
@@ -508,6 +516,7 @@ function runTimers() {
     const t = timers[best];
     if (t.every) t.delay += Math.max(t.period, 1); else t.live = false;
     try { t.f(); } catch (e) { /* as above */ }
+    checkpoint();
   }
 }
 

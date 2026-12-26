@@ -316,6 +316,86 @@ fn page_network() {
     assert!(full.len() > 30 && &full.as_slice()[..30] == b"<p id=\"p\">/a/b.html c=d</p><sc");
 }
 
+/// Wave 41: `async`/`await` page scripts with `fetch`, whose promise is the engine's: kept on
+/// `waits` until `net_done` settles it (a `Response`, or a `TypeError` for a refused request); an
+/// answer to an id that waits for nothing changes nothing.
+#[test]
+#[partial]
+fn page_async_network() {
+    let page = b"<p id=p>-</p><script>var out = [];\
+        async function get(u) { const r = await fetch(u); out.push('got ' + r.status + ' ' + r.url); const j = await r.json(); return j; }\
+        get('/d.json').then(function (j) { out.push('json ' + j.items.length + ' ' + j.items[1].name); document.getElementById('p').textContent = j.items.map(function (i) { return i.name; }).join(','); });\
+        (async function () { try { await fetch('/x'); out.push('not refused'); } catch (e) { out.push('refused ' + e.name + ': ' + e.message); } })();\
+        var f = fetch('/n.txt', { method: 'post', body: 'b' }); out.push('promise ' + (f instanceof Promise));\
+        out.push('sync');</script>";
+    let lim = limits();
+    let mut e = match load_start(lim, page, Vec::new(), Vec::new()) {
+        Some(e) => e,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut errors = Vec::new();
+    let scripts = scripts_of(page);
+    assert!(scripts.len() == 1);
+    assert!(!run_script(&mut e, scripts[0].text.as_slice(), &mut errors));
+    assert!(e.pending_jobs() == 0);
+    assert!(!drain(&mut e, &mut errors));
+    let net = take_net(&mut e);
+    assert!(net.out.len() == 3);
+    assert!(net.out[0].method.as_slice() == b"GET" && net.out[0].url.as_slice() == b"/d.json");
+    assert!(net.out[1].url.as_slice() == b"/x");
+    assert!(net.out[2].method.as_slice() == b"POST" && net.out[2].url.as_slice() == b"/n.txt" && net.out[2].body.as_slice() == b"b");
+    assert!(e.st.host.waits.len() == 3);
+    assert!(e.st.host.waits[0].id == net.out[0].id && e.st.host.waits[2].id == net.out[2].id);
+    assert!(!net_done(&mut e, net.out[1].id, 0, b"", b"", b"http://h/x", b"refused", &mut errors));
+    assert!(!net_done(&mut e, net.out[0].id, 200, b"Content-Type: application/json\n", b"{\"items\": [{\"name\": \"apples\"}, {\"name\": \"pears\"}]}", b"http://h/d.json", b"", &mut errors));
+    assert!(e.st.host.waits.len() == 1);
+    // Twice, or an id nobody waits for: nothing happens.
+    assert!(!net_done(&mut e, net.out[0].id, 200, b"", b"{}", b"http://h/d.json", b"", &mut errors));
+    assert!(!net_done(&mut e, 99, 200, b"", b"{}", b"http://h/d.json", b"", &mut errors));
+    assert!(!net_done(&mut e, net.out[2].id, 404, b"", b"no", b"http://h/n.txt", b"", &mut errors));
+    assert!(e.st.host.waits.len() == 0);
+    assert!(!run_script(&mut e, b"f.then(function (r) { console.log(out.join('|'), r.status, r.ok); });", &mut errors));
+    assert!(errors.len() == 0);
+    assert!(e.st.host.log.as_slice() == b"promise true|sync|refused TypeError: Failed to fetch: refused|got 200 http://h/d.json|json 2 pears 404 false\n");
+    let full = serialize_full(&e.st.host.dom);
+    assert!(full.len() > 30 && &full.as_slice()[..30] == b"<p id=\"p\">apples,pears</p><scr");
+}
+
+/// Wave 41: promise jobs a budget cut short wait in the engine's queue (`pending_jobs`); after
+/// more steps `drain` runs them. The job that was running when the budget ran out is not resumed
+/// (it left the queue when it started): nine of the ten jobs finish.
+#[test]
+#[partial]
+fn page_jobs_resume() {
+    let page = b"<script>var out = []; for (var i = 0; i < 10; i++) { Promise.resolve(i).then(function (v) { var j = 0; while (j < 30000) { j++; } out.push(v); }); }</script>";
+    let lim = limits();
+    let mut e = match load_start(lim, page, Vec::new(), Vec::new()) {
+        Some(e) => e,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut errors = Vec::new();
+    let scripts = scripts_of(page);
+    assert!(scripts.len() == 1);
+    assert!(run_script(&mut e, scripts[0].text.as_slice(), &mut errors));
+    assert!(errors.len() == 1 && errors[0].as_slice() == b"script: out of steps");
+    let left = e.pending_jobs();
+    assert!(left > 0 && left < 10);
+    // No steps: the drain runs out at once and the jobs stay.
+    assert!(drain(&mut e, &mut errors));
+    assert!(e.pending_jobs() <= left);
+    e.add_steps(1 << 24);
+    assert!(!drain(&mut e, &mut errors));
+    assert!(e.pending_jobs() == 0);
+    assert!(!run_script(&mut e, b"console.log(out.length);", &mut errors));
+    assert!(e.st.host.log.as_slice() == b"9\n");
+}
+
 #[test]
 #[partial]
 fn page_events_and_errors() {
