@@ -576,6 +576,14 @@ fn binary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, a: usize,
         other => return other,
     };
     if op == OP_IN {
+        if crate::prim::user_prim(st, va) {
+            // (Wave 57) ToPropertyKey through the key's script methods (UNSPECIFIED).
+            let k = match crate::prim::prim_below(st, p, va, A_STRING_T, d) {
+                Done::DNormal(x) => x,
+                other => return other,
+            };
+            return has_key(st, k, vb, d);
+        }
         return has_key(st, va, vb, d);
     }
     if op == OP_INSTANCEOF {
@@ -637,6 +645,18 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
                 other => other,
             };
         }
+        if host_conv(st, pl, v) {
+            // (Wave 57) A host object's property set to a value with script methods: the host
+            // is given its ToString (UNSPECIFIED: `specs.host_conv`).
+            let pv = match crate::prim::prim_below(st, p, v, A_STRING_T, d) {
+                Done::DNormal(x) => x,
+                other => return other,
+            };
+            return match put_at(st, pl, pv, d) {
+                Done::DNormal(_) => Done::DNormal(v),
+                other => other,
+            };
+        }
         return put_at(st, pl, v, d);
     }
     let old = match get_at(st, pl, d) {
@@ -673,6 +693,29 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
         other => return other,
     };
     put_at(st, pl, r, d)
+}
+
+/// A host object's method k called with args (`HOST_METHOD`).
+fn host_method<H: Host>(st: &mut St<H>, this: Value, k: usize, args: Vec<Value>) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.host_call H-Host.answer st.old types.HOST_METHOD (this ∷ types.Value.VStr k ∷ args) }
+{
+    let mut all = Vec::new();
+    all.push(this);
+    all.push(Value::VStr(k));
+    all.extend_from_slice(args.as_slice());
+    host_call(st, HOST_METHOD, all)
+}
+
+/// (Wave 57) Whether writing v to pl gives a host object a value with script methods
+/// (`specs.host_conv`).
+fn host_conv<H: Host>(st: &St<H>, pl: Place, v: Value) -> bool
+    ensures { result ≡ specs.host_conv st.now pl v }
+{
+    match pl {
+        Place::PKey(o, _) => is_hobj(o) && crate::prim::user_prim(st, v),
+        _ => false,
+    }
 }
 
 /// Whether v is an accessor (what a property defined with `get`/`set` holds).
@@ -777,11 +820,16 @@ fn call<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize, n:
                 Err(e) => return e,
             };
             if is_hobj(this) {
-                let mut all = Vec::new();
-                all.push(this);
-                all.push(Value::VStr(k));
-                all.extend_from_slice(args.as_slice());
-                return host_call(st, HOST_METHOD, all);
+                if crate::prim::any_prim(st, args.as_slice()) {
+                    // (Wave 57) Arguments with script methods reach the host as their ToString
+                    // (UNSPECIFIED).
+                    let a2 = match crate::prim::prim_args(st, p, args, 0, d) {
+                        Ok(a) => a,
+                        Err(e) => return e,
+                    };
+                    return host_method(st, this, k, a2);
+                }
+                return host_method(st, this, k, args);
             }
             let f = match get_key(st, this, Value::VStr(k), d) {
                 Done::DNormal(v) => v,
@@ -881,7 +929,18 @@ pub fn invoke_this<H: Host>(st: &mut St<H>, p: &Program, f: Value, this: Value, 
             }
             native(st, p, k, args, d)
         }
-        Value::VHost(k) => host_call(st, k, args),
+        Value::VHost(k) => {
+            if crate::prim::any_prim(st, args.as_slice()) {
+                // (Wave 57) Arguments with script methods reach the host as their ToString
+                // (UNSPECIFIED).
+                let a2 = match crate::prim::prim_args(st, p, args, 0, d) {
+                    Ok(a) => a,
+                    Err(e) => return e,
+                };
+                return host_call(st, k, a2);
+            }
+            host_call(st, k, args)
+        }
         _ => type_error(st, A_M_NOT_FUNCTION),
     }
 }
@@ -974,7 +1033,7 @@ fn fun_method<H: Host>(st: &mut St<H>, p: &Program, a: usize, this: Value, args:
 }
 
 /// Method value `VNative(k)` called with `this`.
-fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+pub fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, args: Vec<Value>, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.native_method (specs.ev H-Host.answer p.now d) st.old k this args) }
 {
@@ -1001,6 +1060,10 @@ fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, ar
     }
     match this {
         Value::VStr(s) => {
+            if crate::prim::any_prim(st, args.as_slice()) {
+                // (Wave 57) Arguments with script methods are converted first (UNSPECIFIED).
+                return crate::prim::string_hooked(st, p, k, this, args, d);
+            }
             let a = k.saturating_sub(M_STR);
             if a == A_REPLACE || a == A_REPLACEALL {
                 return crate::rx::string_replace(st, p, s, args.as_slice(), a == A_REPLACEALL, d);
@@ -1076,6 +1139,10 @@ fn array_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args:
     };
     if kind(st, c) != K_ARR {
         return type_error(st, A_M_NOT_FUNCTION);
+    }
+    if (a == A_JOIN || a == A_TOSTRING) && (crate::prim::user_prim(st, this) || crate::prim::user_prim(st, arg(args.as_slice(), 0))) {
+        // (Wave 57) Elements or a separator with script methods (UNSPECIFIED: `join_hook`).
+        return crate::prim::hooked_join(st, p, c, args, d);
     }
     if a == A_MAP || a == A_FILTER || a == A_FOREACH {
         let f = arg(args.as_slice(), 0);
