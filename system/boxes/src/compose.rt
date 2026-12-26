@@ -1,0 +1,1545 @@
+//! Wave 56 (boxpos): inline-blocks, positioned boxes and tables, laid out by composing runs of
+//! the proved machine (`flow`). `layout_full` lays a page out with `layout_with` when it uses
+//! none of these (`specs.plain`), so every theorem of `layout_with` holds for such pages;
+//! otherwise it drives the same machine item by item (`flow::step`) and handles each new
+//! element itself:
+//!
+//! * an inline-block (and an inline-table) is laid out on its own, as a block at its
+//!   shrink-to-fit width (`flow::fl_u`, CSS 2.1 §10.3.9), by a nested run; the line gets an
+//!   image-like placeholder of its margin box (baseline: its last line box's, `Ext.valign` 6)
+//!   and after the run the nested frags are moved into the placeholder's place;
+//! * a table is laid out by `table` (automatic layout, see README) into a box the flow takes as
+//!   a block of that size;
+//! * absolutely positioned and fixed elements are left out of the flow and laid out after it
+//!   against their containing block (§10.3.7, §10.6.4), in layers above the flow (z-index);
+//! * relatively positioned (and sticky) elements are moved after the run, with what is in them.
+//!
+//! Nothing here has a value specification: it is proved total and free of overflow and
+//! out-of-bounds access, and it is tested (src/tests.rt, model/model.py's `layout_full`).
+
+use crate::flow::{close_el, fit_w, fl_u, init, layout_with, nauto, step};
+use crate::float::fbot;
+use crate::font::Fonts;
+use crate::inline::{bound, is_ws, l_top, ts_of};
+use crate::width::{hpad, is_auto, mbv, mlv, mrv, mtv, px_of, sat, used_w, vpad};
+use crate::{BoxPaint, Ext, FBox, Frag, IBox, Item, Layout, Len, Style};
+
+/// Placeholder image ids (`PH + n`): never a picture's id.
+const PH: u32 = 4026531840;
+/// How deep inline-blocks, tables and positioned boxes may nest in each other (deeper ones are
+/// laid out as the machine alone would: as inline or block boxes).
+const FUEL: u32 = 24;
+/// No positioned ancestor.
+const NOANC: usize = 18446744073709551615;
+/// The most rows, cells and columns of a table that are laid out (the rest is dropped).
+const MAXCELLS: usize = 4096;
+const MAXCOLS: usize = 256;
+
+/// Whether an element opens one of the wave-56 features (`specs.new_st`): inline-block, a table
+/// display, or a position other than static.
+fn new_st(s: &Style, e: &Ext) -> bool
+    ensures { result ≡ specs.new_st s.now e.now }
+{
+    s.display == 2 || 5 <= s.display || e.position != 0
+}
+
+fn new_it(it: &Item) -> bool
+    ensures { result ≡ specs.new_it it.now }
+{
+    match it {
+        Item::Open(s) => new_st(s, &Ext::initial()),
+        Item::OpenX(s, e) => new_st(s, e),
+        _ => false,
+    }
+}
+
+/// The items use none of the wave-56 features (`specs.plain`).
+pub fn plain(items: &[Item]) -> bool
+    ensures { result ≡ specs.plain items.now }
+{
+    for it in items {
+        if new_it(it) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lays out `items` in a viewport `vw` × `vh` px with inline-blocks, positioned boxes and tables
+/// (see the module comment). When the items use none of them (`specs.plain`), the result is
+/// `layout_with`'s, with its four theorems.
+pub fn layout_full<F: Fonts>(fonts: &F, items: &[Item], vw: u32, vh: u32, root: &Style) -> Layout
+    ensures plain { specs.plain items.now ≡ true → result ≡ specs.layout (F-Fonts.fm fonts.now) items.now vw root.now }
+    ensures placed { specs.plain items.now ≡ true → specs.Placed vw result.frags }
+    ensures covered { specs.plain items.now ≡ true → specs.words_text result.text result.frags ≡ specs.visible items.now }
+    ensures floats { specs.plain items.now ≡ true → specs.FloatsOk result.floats }
+    ensures clear { specs.plain items.now ≡ true → specs.LinesClear result.floats result.frags }
+{
+    if plain(items) {
+        layout_with(fonts, items, vw, root)
+    } else {
+        drive(fonts, items, 0, items.len(), vw, vh, *root, *root, Ext::initial(), false, true, 0, FUEL)
+    }
+}
+
+// ---- small arithmetic
+
+fn s32(v: u64) -> u32 {
+    if v > 4294967295 { 4294967295 } else { v as u32 }
+}
+
+fn sa(a: u64, b: u64) -> u64 {
+    a.saturating_add(b)
+}
+
+fn ss(a: u64, b: u64) -> u64 {
+    a.saturating_sub(b)
+}
+
+fn add32(a: u32, b: u32) -> u32 {
+    s32(a as u64 + b as u64)
+}
+
+/// `a + d` cut to `[0, 2^32 - 1]`.
+fn addi(a: u32, d: i64) -> u32 {
+    let d = if d > 4294967295 { 4294967295 } else if d < -4294967295 { -4294967295 } else { d };
+    let v = a as i64 + d;
+    if v < 0 { 0 } else if v > 4294967295 { 4294967295 } else { v as u32 }
+}
+
+fn lyadd(a: u8, b: u8) -> u8 {
+    let v = a as u32 + b as u32;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+/// The layer of a positioned element's boxes: 128 plus its z-index (cut to [-127, 127]).
+fn zlayer(z: i32) -> u8 {
+    let z = if z > 127 { 127 } else if z < -127 { -127 } else { z };
+    (128 + z) as u8
+}
+
+/// A side's offset in px against `base` (None for auto); negative if its bit is in `neg`.
+fn off_of(l: Len, neg: u8, bit: u8, base: u32) -> Option<i64> {
+    if is_auto(l) {
+        None
+    } else {
+        let v = px_of(l, base as u64) as i64;
+        if neg & bit != 0 { Some(0i64.saturating_sub(v)) } else { Some(v) }
+    }
+}
+
+fn len_px(v: u64) -> Len {
+    Len { kind: 1, v: s32(v) }
+}
+
+fn auto_len() -> Len {
+    Len { kind: 0, v: 0 }
+}
+
+/// The index of the `Close` that ends the element opened at `i` (or `end`).
+fn close_of(items: &[Item], i: usize, end: usize) -> usize {
+    let end = if end < items.len() { end } else { items.len() };
+    if i >= end {
+        return end;
+    }
+    let mut d: usize = 0;
+    for k in (i + 1)..end {
+        match &items[k] {
+            Item::Open(_) => {
+                if d < k {
+                    d += 1;
+                }
+            }
+            Item::OpenX(_, _) => {
+                if d < k {
+                    d += 1;
+                }
+            }
+            Item::Close => {
+                if d == 0 {
+                    return k;
+                }
+                d -= 1;
+            }
+            _ => {}
+        }
+    }
+    end
+}
+
+/// What item `it` opens, if anything: its style and `Ext`.
+fn opened(it: &Item) -> Option<(Style, Ext)> {
+    match it {
+        Item::Open(s) => Some((*s, Ext::initial())),
+        Item::OpenX(s, e) => Some((*s, *e)),
+        _ => None,
+    }
+}
+
+/// How the driver treats an element: 0 by the machine; 1 inline-block; 2 absolute; 3 fixed;
+/// 4 table; 5 inline-table; 6 skipped (table columns); 7 a table part outside a table (a block).
+fn kind_of(s: &Style, e: &Ext) -> u8 {
+    if s.display == 3 {
+        0
+    } else if e.position == 2 {
+        2
+    } else if e.position == 3 {
+        3
+    } else if s.display == 5 {
+        4
+    } else if s.display == 6 {
+        5
+    } else if s.display == 11 {
+        6
+    } else if 7 <= s.display && s.display <= 10 {
+        7
+    } else if s.display == 2 && e.float == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// An empty layout.
+fn empty() -> Layout {
+    Layout { frags: Vec::new(), boxes: Vec::new(), text: Vec::new(), height: 0, ibs: Vec::new(), floats: Vec::new() }
+}
+
+/// A laid-out inline-block or table waiting for its placeholder: the image id `id` (inline) or
+/// the item `src` of a placeholder block (`block`), and the offset of its origin in the
+/// placeholder.
+#[derive(Drop)]
+struct Sub {
+    lay: Layout,
+    id: u32,
+    src: usize,
+    block: bool,
+    dx: u32,
+    dy: u32,
+}
+
+/// An absolutely positioned or fixed element waiting for the flow: its items `lo..hi`, its
+/// positioned ancestor's item (`NOANC` if none), its static position (`ph` a placeholder image
+/// id when it was on a line, else `sx`, `sy`), whether it is block-level, fixed, and the text
+/// style around it.
+#[derive(Clone, Copy)]
+struct Abs {
+    lo: usize,
+    hi: usize,
+    anc: usize,
+    sx: u32,
+    sy: u32,
+    ph: u32,
+    blk: bool,
+    fixed: bool,
+    root: Style,
+}
+
+/// A relatively positioned element: its items and its containing block's width.
+#[derive(Clone, Copy)]
+struct Rel {
+    lo: usize,
+    hi: usize,
+    cw: u32,
+}
+
+/// The baseline of a laid-out inline-block: its last line box's in the flow (layer 0, the
+/// highest such one at the bottom), else `h` (the bottom margin edge).
+fn last_base(l: &Layout, h: u32) -> u32 {
+    let mut b: Option<u32> = None;
+    for f in l.frags.as_slice() {
+        if f.kind == 1 && f.layer == 0 {
+            b = Some(add32(f.y, f.base));
+        }
+    }
+    match b {
+        Some(v) => v,
+        None => h,
+    }
+}
+
+/// The rightmost edge of a layout's frags other than line boxes.
+fn right_of(l: &Layout) -> u32 {
+    let mut m: u32 = 0;
+    for f in l.frags.as_slice() {
+        if f.kind != 1 {
+            let r = add32(f.x, f.w);
+            if m < r {
+                m = r;
+            }
+        }
+    }
+    m
+}
+
+/// Frag `f` of a nested layout moved by `(dx, dy)`, `dd` deeper and into layer `ly` and up,
+/// its box slot, inline box and text offsets moved past what the outer layout had.
+fn mv(f: Frag, dx: u32, dy: u32, dd: u64, ly: u8, slot0: usize, ib0: u32, off0: usize, bfc0: u32, fix: bool) -> Frag {
+    let mut g = f;
+    g.x = add32(f.x, dx);
+    g.cx = add32(f.cx, dx);
+    g.mx0 = add32(f.mx0, dx);
+    g.mx1 = add32(f.mx1, dx);
+    g.y = add32(f.y, dy);
+    g.cy = add32(f.cy, dy);
+    g.depth = if f.depth < 4294967296 && dd < 4294967296 { f.depth + dd } else { 4294967296 };
+    g.layer = lyadd(ly, f.layer);
+    if f.kind == 0 {
+        g.slot = if f.slot < 4294967296 && slot0 < 4294967296 { f.slot + slot0 } else { 4294967296 };
+    }
+    if f.ib != 0 {
+        g.ib = add32(f.ib, ib0);
+    }
+    if f.kind == 2 {
+        g.off = if f.off < 4294967296 && off0 < 4294967296 { f.off + off0 } else { 4294967296 };
+    }
+    if f.bfc == 0 {
+        g.bfc = bfc0;
+    }
+    g.fix = f.fix || fix;
+    g
+}
+
+/// Appends layout `sub` to `out` moved by `(dx, dy)`, `dd` deeper, in layer `ly` and up.
+fn add_sub(out: &mut Layout, sub: &Layout, dx: u32, dy: u32, dd: u64, ly: u8, bfc0: u32, fix: bool) {
+    let slot0 = out.boxes.len();
+    let ib0 = s32(out.ibs.len() as u64);
+    let off0 = out.text.len();
+    for b in sub.boxes.as_slice() {
+        let mut c = *b;
+        c.x = add32(b.x, dx);
+        c.y = add32(b.y, dy);
+        c.layer = lyadd(ly, b.layer);
+        c.fix = b.fix || fix;
+        out.boxes.push(c);
+    }
+    for ib in sub.ibs.as_slice() {
+        let mut c = *ib;
+        if ib.parent != 0 {
+            c.parent = add32(ib.parent, ib0);
+        }
+        out.ibs.push(c);
+    }
+    out.text.extend_from_slice(sub.text.as_slice());
+    for g in sub.floats.as_slice() {
+        let mut c = *g;
+        c.x = add32(g.x, dx);
+        c.y = add32(g.y, dy);
+        c.cx = add32(g.cx, dx);
+        c.top0 = add32(g.top0, dy);
+        if g.bfc == 0 {
+            c.bfc = bfc0;
+        }
+        out.floats.push(c);
+    }
+    for f in sub.frags.as_slice() {
+        out.frags.push(mv(*f, dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix));
+    }
+}
+
+/// Which waiting layout frag `f` is the placeholder of (`subs.len()` if none).
+fn sub_of(subs: &[Sub], f: &Frag) -> usize {
+    let mut k = 0;
+    for sb in subs {
+        if sb.block {
+            if f.kind == 0 && f.src == sb.src {
+                return k;
+            }
+        } else if f.kind == 3 && f.img == sb.id {
+            return k;
+        }
+        k = k.saturating_add(1);
+    }
+    subs.len()
+}
+
+/// The layout `base` with each waiting layout moved into its placeholder (inline placeholders
+/// become kind 7 frags: hit, not painted), the nested frags just before it (post-order).
+fn splice(base: Layout, subs: &[Sub]) -> Layout {
+    let frags = base.frags;
+    let mut out = Layout { frags: Vec::new(), boxes: base.boxes, text: base.text, height: base.height, ibs: base.ibs, floats: base.floats };
+    for f in frags.as_slice() {
+        let mut g = *f;
+        let k = sub_of(subs, f);
+        if k < subs.len() {
+            let sb = &subs[k];
+            let dd = if f.depth < 4294967296 { f.depth + 1 } else { 4294967296 };
+            let b0 = s32(sa(sb.src as u64, 1));
+            add_sub(&mut out, &sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), dd, f.layer, b0, f.fix);
+            if !sb.block {
+                g.kind = 7;
+            }
+        } else if f.kind == 3 && f.img >= PH {
+            g.kind = 7;
+        }
+        out.frags.push(g);
+    }
+    out
+}
+
+/// Moves frag `q` of `l` and what is in it (the frags before it that are deeper) by `(dx, dy)`
+/// into layer `zl`, with their boxes.
+fn shift_tree(l: &mut Layout, q: usize, dx: i64, dy: i64, zl: u8) {
+    if q >= l.frags.len() {
+        return;
+    }
+    let d = l.frags[q].depth;
+    let mut lo = q;
+    let mut stop = false;
+    for _k in 0..q {
+        if !stop {
+            if lo > 0 && lo - 1 < l.frags.len() && l.frags[lo - 1].depth > d {
+                lo -= 1;
+            } else {
+                stop = true;
+            }
+        }
+    }
+    for k in lo..(q + 1) {
+        if k < l.frags.len() {
+            shift_frag(l, k, dx, dy, zl);
+        }
+    }
+}
+
+fn shift_frag(l: &mut Layout, k: usize, dx: i64, dy: i64, zl: u8) {
+    if k >= l.frags.len() {
+        return;
+    }
+    let mut g = l.frags[k];
+    g.x = addi(g.x, dx);
+    g.cx = addi(g.cx, dx);
+    g.mx0 = addi(g.mx0, dx);
+    g.mx1 = addi(g.mx1, dx);
+    g.y = addi(g.y, dy);
+    g.cy = addi(g.cy, dy);
+    g.layer = if g.layer < 128 { lyadd(zl, g.layer) } else { lyadd(g.layer, 1) };
+    l.frags[k] = g;
+    if g.kind == 0 && g.slot < l.boxes.len() {
+        let mut b = l.boxes[g.slot];
+        b.x = addi(b.x, dx);
+        b.y = addi(b.y, dy);
+        b.layer = g.layer;
+        l.boxes[g.slot] = b;
+    }
+}
+
+/// The frag of the box element `src` makes (a block box or an inline-block's placeholder).
+fn box_frag(l: &Layout, src: usize) -> Option<usize> {
+    let mut k = 0;
+    for f in l.frags.as_slice() {
+        if f.src == src && (f.kind == 0 || f.kind == 7) {
+            return Some(k);
+        }
+        k = k.saturating_add(1);
+    }
+    None
+}
+
+/// Moves relatively positioned element `r` (style `s`, `e`) by its offsets (CSS 2.1 §9.4.3):
+/// `left` (else minus `right`) of its containing block's width; `top` (else minus `bottom`),
+/// a percentage counting as 0. A box element moves with what is in it, an inline one its pieces.
+fn place_rel(l: &mut Layout, r: Rel, e: &Ext) {
+    let dx = match off_of(e.off_left, e.off_neg, 8, r.cw) {
+        Some(v) => v,
+        None => match off_of(e.off_right, e.off_neg, 2, r.cw) {
+            Some(v) => 0i64.saturating_sub(v),
+            None => 0,
+        },
+    };
+    let dy = match off_of(e.off_top, e.off_neg, 1, 0) {
+        Some(v) => v,
+        None => match off_of(e.off_bottom, e.off_neg, 4, 0) {
+            Some(v) => 0i64.saturating_sub(v),
+            None => 0,
+        },
+    };
+    let zl = zlayer(e.z_index);
+    match box_frag(l, r.lo) {
+        Some(q) => shift_tree(l, q, dx, dy, zl),
+        None => {
+            let n = l.frags.len();
+            for k in 0..n {
+                if k < l.frags.len() {
+                    let f = l.frags[k];
+                    if f.src >= r.lo && f.src <= r.hi && f.kind != 1 {
+                        shift_frag(l, k, dx, dy, zl);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A rectangle: x, y, w, h.
+#[derive(Clone, Copy)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// The containing block an absolutely positioned element finds in its ancestor `anc` (item
+/// `anc` to `ahi`): the padding box of the ancestor's box, else the box around its pieces.
+fn cb_of(l: &Layout, anc: usize, ahi: usize) -> Option<Rect> {
+    for f in l.frags.as_slice() {
+        if f.src == anc && f.kind == 0 {
+            let x = add32(f.x, f.bl);
+            let y = add32(f.y, f.bt);
+            let w = s32((f.w as u64).saturating_sub(f.bl as u64 + f.br as u64));
+            let h = s32((f.h as u64).saturating_sub(f.bt as u64 + f.bb as u64));
+            return Some(Rect { x, y, w, h });
+        }
+    }
+    let mut x0: u32 = 4294967295;
+    let mut y0: u32 = 4294967295;
+    let mut x1: u32 = 0;
+    let mut y1: u32 = 0;
+    let mut any = false;
+    for f in l.frags.as_slice() {
+        if f.src >= anc && f.src <= ahi && f.kind >= 2 && f.kind != 7 || f.src == anc && f.kind == 7 {
+            any = true;
+            if f.x < x0 {
+                x0 = f.x;
+            }
+            if f.y < y0 {
+                y0 = f.y;
+            }
+            let r = add32(f.x, f.w);
+            let b = add32(f.y, f.h);
+            if x1 < r {
+                x1 = r;
+            }
+            if y1 < b {
+                y1 = b;
+            }
+        }
+    }
+    if any {
+        Some(Rect { x: x0, y: y0, w: if x1 > x0 { x1 - x0 } else { 0 }, h: if y1 > y0 { y1 - y0 } else { 0 } })
+    } else {
+        None
+    }
+}
+
+/// The static position of a waiting element from its placeholder image `ph`: the image's left
+/// edge and its line's top (inline-level), or the line's left edge and bottom (block-level).
+fn static_of(l: &Layout, ph: u32, blk: bool) -> Option<(u32, u32)> {
+    let mut found = false;
+    let mut px: u32 = 0;
+    let mut py: u32 = 0;
+    let mut pd: u64 = 0;
+    for f in l.frags.as_slice() {
+        if !found {
+            if (f.kind == 3 || f.kind == 7) && f.img == ph {
+                found = true;
+                px = f.x;
+                py = f.y;
+                pd = f.depth;
+            }
+        } else if f.kind == 1 && f.depth < pd {
+            if blk {
+                return Some((f.x, add32(f.y, f.h)));
+            }
+            return Some((px, f.y));
+        }
+    }
+    if found { Some((px, py)) } else { None }
+}
+
+/// The style a nested run lays element `s` out in as its root block: a block of content width
+/// `u` (or auto), auto horizontal margins 0, unfloated, unpositioned.
+fn root_block(s: Style, u: Option<u64>) -> Style {
+    let mut t = s;
+    t.display = 1;
+    match u {
+        Some(v) => {
+            t.width = len_px(v);
+            t.border_box = false;
+            t.min_width = auto_len();
+            t.max_width = auto_len();
+        }
+        None => {}
+    }
+    t.margin_left = nauto(s.margin_left);
+    t.margin_right = nauto(s.margin_right);
+    t
+}
+
+fn root_ext(e: Ext) -> Ext {
+    let mut f = e;
+    f.float = 0;
+    f.clear = 0;
+    f.position = 0;
+    f.line_break = false;
+    f
+}
+
+/// Lays out items `lo..hi` at width `w` in a viewport `vw` × `vh` (`vh` for fixed boxes), with
+/// text style `root` outside; with `ov`, item `lo` opens with style `ovs`/`ove` instead of its
+/// own (the root block of a nested run). `mode` 0 is normal flow, 1 lays the table opened at
+/// `lo` out (see `table`). `top`: the page's run (fixed boxes are fixed only there).
+fn drive<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, ovs: Style, ove: Ext, ov: bool, top: bool, mode: u8, fuel: u32) -> Layout {
+    if fuel == 0 {
+        return flow_only(fonts, items, lo, hi, w, root, ovs, ove, ov);
+    }
+    if mode == 1 {
+        return table(fonts, items, lo, hi, w, vh, root, fuel);
+    }
+    let end = if hi < items.len() { hi } else { items.len() };
+    let rt = ts_of(fonts, root, Ext::initial());
+    let mut st = init(w, rt);
+    let mut subs: Vec<Sub> = Vec::new();
+    let mut abss: Vec<Abs> = Vec::new();
+    let mut rels: Vec<Rel> = Vec::new();
+    let mut anc: Vec<(usize, bool)> = Vec::new();
+    let mut nph: u32 = 0;
+    let mut next = lo;
+    for i in lo..end {
+        if i >= next {
+            if i == lo && ov {
+                let it = Item::OpenX(ovs, ove);
+                step(fonts, &mut st, i, &it, &items[i + 1..end]);
+                anc.push((i, true));
+            } else {
+                match opened(&items[i]) {
+                    Some((s, e)) => {
+                        let k = if st.skip == 0 { kind_of(&s, &e) } else { 0 };
+                        if k == 0 {
+                            if st.skip == 0 && s.display != 3 {
+                                let p = e.position == 1 || e.position == 4;
+                                if p {
+                                    rels.push(Rel { lo: i, hi: close_of(items, i, end), cw: st.cur.cw });
+                                }
+                                anc.push((i, p));
+                            }
+                            step(fonts, &mut st, i, &items[i], &items[i + 1..end]);
+                        } else if k == 7 {
+                            let mut b = s;
+                            b.display = 1;
+                            let it = Item::OpenX(b, e);
+                            step(fonts, &mut st, i, &it, &items[i + 1..end]);
+                            anc.push((i, false));
+                        } else {
+                            let j = close_of(items, i, end);
+                            next = if j < end { j + 1 } else { end };
+                            if (k == 1 || k == 4 || k == 5) && (e.position == 1 || e.position == 4) {
+                                rels.push(Rel { lo: i, hi: j, cw: st.cur.cw });
+                            }
+                            if k == 1 || k == 5 {
+                                let cw = st.cur.cw;
+                                let (lay, mw, mh, dx, dy, base) = if k == 1 {
+                                    let t = ts_of(fonts, s, e);
+                                    let u = fl_u(fonts, cw as u64, t, &items[i + 1..end]);
+                                    let mw = sat(mlv(s, cw as u64) + (u + hpad(s)) + mrv(s, cw as u64));
+                                    let lay = drive(fonts, items, i, next, s32(mw), vh, st.tx.s, root_block(s, Some(u)), root_ext(e), true, false, 0, fuel - 1);
+                                    let_ib(lay, s32(mw), e)
+                                } else {
+                                    let lay = drive(fonts, items, i, next, cw, vh, st.tx.s, s, e, false, false, 1, fuel - 1);
+                                    let tw = right_of(&lay);
+                                    let ml = s32(mlv(s, cw as u64));
+                                    let mt = s32(mtv(s, cw as u64));
+                                    let mw = add32(add32(ml, tw), s32(mrv(s, cw as u64)));
+                                    let mh = add32(add32(mt, lay.height), s32(mbv(s, cw as u64)));
+                                    let base = add32(mt, last_base(&lay, lay.height));
+                                    (lay, mw, mh, ml, mt, base)
+                                };
+                                let id = add32(PH, nph);
+                                nph = add32(nph, 1);
+                                let mut ws = s;
+                                ws.display = 0;
+                                ws.padding_top = 0;
+                                ws.padding_right = 0;
+                                ws.padding_bottom = 0;
+                                ws.padding_left = 0;
+                                ws.border_top = 0;
+                                ws.border_right = 0;
+                                ws.border_bottom = 0;
+                                ws.border_left = 0;
+                                ws.background = 0;
+                                ws.border_color = 0;
+                                ws.white_space = st.tx.s.white_space;
+                                let mut we = root_ext(e);
+                                we.overflow = 0;
+                                if !(1 <= e.valign && e.valign <= 5) {
+                                    we.valign = 6;
+                                }
+                                we.vbase = base;
+                                let wi = Item::OpenX(ws, we);
+                                let im = Item::Image(mw, mh, id);
+                                let cl = Item::Close;
+                                step(fonts, &mut st, i, &wi, &[]);
+                                step(fonts, &mut st, i, &im, &[]);
+                                step(fonts, &mut st, j, &cl, &[]);
+                                subs.push(Sub { lay, id, src: i, block: false, dx, dy });
+                            } else if k == 4 {
+                                let cw = st.cur.cw;
+                                let lay = drive(fonts, items, i, next, cw, vh, st.tx.s, s, e, false, false, 1, fuel - 1);
+                                let tw = right_of(&lay);
+                                let mut ps = s;
+                                ps.display = 1;
+                                ps.width = len_px(tw as u64);
+                                ps.height = len_px(lay.height as u64);
+                                ps.min_width = auto_len();
+                                ps.max_width = auto_len();
+                                ps.min_height = auto_len();
+                                ps.max_height = auto_len();
+                                ps.border_box = false;
+                                ps.padding_top = 0;
+                                ps.padding_right = 0;
+                                ps.padding_bottom = 0;
+                                ps.padding_left = 0;
+                                ps.border_top = 0;
+                                ps.border_right = 0;
+                                ps.border_bottom = 0;
+                                ps.border_left = 0;
+                                ps.background = 0;
+                                ps.border_color = 0;
+                                ps.list_style = 0;
+                                let mut pe = e;
+                                pe.overflow = 0;
+                                pe.position = 0;
+                                let po = Item::OpenX(ps, pe);
+                                let cl = Item::Close;
+                                step(fonts, &mut st, i, &po, &[]);
+                                step(fonts, &mut st, j, &cl, &[]);
+                                subs.push(Sub { lay, id: 0, src: i, block: true, dx: 0, dy: 0 });
+                            } else if k == 2 || k == 3 {
+                                let blk = s.display == 1 || s.display == 4 || s.display == 5;
+                                let mut a = NOANC;
+                                for p in anc.as_slice() {
+                                    if p.1 {
+                                        a = p.0;
+                                    }
+                                }
+                                let (sx, sy, ph) = if st.line.len() == 0 {
+                                    let x = if blk { st.cur.cx } else { add32(st.cur.cx, st.lw) };
+                                    (x, l_top(&st), 0)
+                                } else {
+                                    let id = add32(PH, nph);
+                                    nph = add32(nph, 1);
+                                    let im = Item::Image(0, 0, id);
+                                    step(fonts, &mut st, i, &im, &[]);
+                                    (0, 0, id)
+                                };
+                                abss.push(Abs { lo: i, hi: next, anc: a, sx, sy, ph, blk, fixed: k == 3 && top, root: st.tx.s });
+                            }
+                        }
+                    }
+                    None => {
+                        let cl = match &items[i] {
+                            Item::Close => true,
+                            _ => false,
+                        };
+                        if cl && st.skip == 0 {
+                            anc.pop();
+                        }
+                        step(fonts, &mut st, i, &items[i], &items[i + 1..end]);
+                    }
+                }
+            }
+        }
+    }
+    let base = finish(st);
+    let mut lay = splice(base, subs.as_slice());
+    for r in rels.as_slice() {
+        if r.lo < items.len() {
+            match opened(&items[r.lo]) {
+                Some((_, e)) => place_rel(&mut lay, *r, &e),
+                None => {}
+            }
+        }
+    }
+    // Absolutely positioned boxes are out of the flow: a nested run's height (an inline-block's,
+    // a cell's) leaves them out; the page's takes them in (so that they can be scrolled to).
+    let vw = w;
+    let h0 = lay.height;
+    for a in abss.as_slice() {
+        place_abs(fonts, &mut lay, items, *a, vw, vh, top, fuel);
+    }
+    if !top {
+        lay.height = h0;
+    }
+    lay
+}
+
+/// The run's end, as `layout_go`'s: open elements closed, the last line emitted, the height.
+fn finish(st: crate::St) -> Layout {
+    let mut st = st;
+    let n = st.kinds.len();
+    for _k in 0..n {
+        close_el(&mut st, 0);
+    }
+    bound(&mut st);
+    let a = sat(st.cur.y as u64 + st.cur.pm as u64);
+    let b = sat(fbot(0, st.flog.as_slice()));
+    let h = if a < b { b } else { a };
+    Layout { frags: st.out, boxes: st.boxes, text: st.text, height: h as u32, ibs: st.ibs, floats: st.flog }
+}
+
+/// Items `lo..hi` through the machine alone (what nesting deeper than `FUEL` gets).
+fn flow_only<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, root: Style, ovs: Style, ove: Ext, ov: bool) -> Layout {
+    let end = if hi < items.len() { hi } else { items.len() };
+    let rt = ts_of(fonts, root, Ext::initial());
+    let mut st = init(w, rt);
+    for i in lo..end {
+        if i == lo && ov {
+            let it = Item::OpenX(ovs, ove);
+            step(fonts, &mut st, i, &it, &items[i + 1..end]);
+        } else {
+            step(fonts, &mut st, i, &items[i], &items[i + 1..end]);
+        }
+    }
+    finish(st)
+}
+
+/// The inline-block's laid-out run, its margin box (`mw` wide, its height high), no offset, and
+/// its baseline: its last line box's, or the bottom margin edge if `overflow` is not visible
+/// (CSS 2.1 §10.8.1), except for `overflow` 4 (clip), which keeps the line's (as render asks
+/// for a text field's box, whose baseline is its text's).
+fn let_ib(lay: Layout, mw: u32, e: Ext) -> (Layout, u32, u32, u32, u32, u32) {
+    let h = lay.height;
+    let b = if e.overflow != 0 && e.overflow != 4 { h } else { last_base(&lay, h) };
+    (lay, mw, h, 0, 0, b)
+}
+
+/// Lays out the absolutely positioned (or fixed) element `a` and adds it to `l` above the flow.
+/// Containing block: the viewport (fixed, in the page's run), the padding box of its nearest
+/// positioned ancestor, else the run's area (the viewport for the page). Horizontally (CSS 2.1
+/// §10.3.7): `left` and `right` and `width` auto as stated in README; vertically (§10.6.4)
+/// likewise; the element is laid out as a block of the width found (shrink-to-fit when `width`
+/// is auto and `left` or `right` is auto), then placed.
+fn place_abs<F: Fonts>(fonts: &F, l: &mut Layout, items: &[Item], a: Abs, vw: u32, vh: u32, top: bool, fuel: u32) {
+    if a.lo >= items.len() || fuel == 0 {
+        return;
+    }
+    let (s, e) = match opened(&items[a.lo]) {
+        Some(p) => p,
+        None => return,
+    };
+    let area_h = if top && vh > l.height { vh } else { l.height };
+    let area = Rect { x: 0, y: 0, w: vw, h: area_h };
+    let cb = if a.fixed {
+        Rect { x: 0, y: 0, w: vw, h: vh }
+    } else if a.anc == NOANC {
+        area
+    } else {
+        match cb_of(l, a.anc, close_of(items, a.anc, items.len())) {
+            Some(r) => r,
+            None => area,
+        }
+    };
+    let (sx, sy) = if a.ph != 0 {
+        match static_of(l, a.ph, a.blk) {
+            Some(p) => p,
+            None => (cb.x, cb.y),
+        }
+    } else {
+        (a.sx, a.sy)
+    };
+    let cw = cb.w as u64;
+    let left = off_of(e.off_left, e.off_neg, 8, cb.w);
+    let right = off_of(e.off_right, e.off_neg, 2, cb.w);
+    let topo = off_of(e.off_top, e.off_neg, 1, cb.h);
+    let bot = off_of(e.off_bottom, e.off_neg, 4, cb.h);
+    let pad = hpad(s);
+    let ml0 = mlv(s, cw);
+    let mr0 = mrv(s, cw);
+    // The content width.
+    let u: u64 = if !is_auto(s.width) {
+        used_w(s, cw)
+    } else {
+        match (left, right) {
+            (Some(lv), Some(rv)) => {
+                let used = lv.saturating_add(rv).saturating_add(ml0 as i64).saturating_add(mr0 as i64).saturating_add(pad as i64);
+                let r = (cw as i64).saturating_sub(used);
+                if r > 0 { r as u64 } else { 0 }
+            }
+            _ => {
+                let lv = match left {
+                    Some(v) => v,
+                    None => 0,
+                };
+                let rv = match right {
+                    Some(v) => v,
+                    None => 0,
+                };
+                let used = lv.saturating_add(rv);
+                let r = (cw as i64).saturating_sub(used);
+                let avail = if r > 0 { r as u64 } else { 0 };
+                let t = ts_of(fonts, s, e);
+                let hi2 = if a.hi <= items.len() { a.hi } else { items.len() };
+                let lo2 = if a.lo + 1 <= hi2 { a.lo + 1 } else { hi2 };
+                fl_u(fonts, sat(avail), t, &items[lo2..hi2])
+            }
+        }
+    };
+    let bw = sat(sa(u, pad));
+    // Auto margins centre a box with `left`, `right` and `width` all given.
+    let both = is_auto(s.margin_left) && is_auto(s.margin_right) && !is_auto(s.width);
+    let (ml, mr) = match (left, right) {
+        (Some(lv), Some(rv)) => {
+            if both {
+                let room = (cw as i64).saturating_sub(lv).saturating_sub(rv).saturating_sub(bw as i64);
+                let m = if room > 0 { (room / 2) as u64 } else { 0 };
+                (m, m)
+            } else {
+                (ml0, mr0)
+            }
+        }
+        _ => (ml0, mr0),
+    };
+    let x: u32 = match left {
+        Some(lv) => addi(cb.x, lv.saturating_add(ml as i64)),
+        None => match right {
+            Some(rv) => addi(cb.x, (cw as i64).saturating_sub(rv).saturating_sub(mr as i64).saturating_sub(bw as i64)),
+            None => add32(sx, s32(ml)),
+        },
+    };
+    // The height: `top` and `bottom` given and `height` auto stretch it.
+    let mt = mtv(s, cw);
+    let mb = mbv(s, cw);
+    let mut bs = root_block(s, Some(u));
+    bs.margin_left = Len { kind: 1, v: 0 };
+    bs.margin_right = Len { kind: 1, v: 0 };
+    if bs.height.kind == 2 {
+        bs.height = len_px(sat(px_of(bs.height, cb.h as u64)));
+    }
+    match (topo, bot) {
+        (Some(tv), Some(bv)) => {
+            if is_auto(s.height) {
+                let used = tv.saturating_add(bv).saturating_add(mt as i64).saturating_add(mb as i64).saturating_add(vpad(s) as i64);
+                let r = (cb.h as i64).saturating_sub(used);
+                bs.height = len_px(if r > 0 { r as u64 } else { 0 });
+            }
+        }
+        _ => {}
+    }
+    let bw32 = s32(bw);
+    let sub = drive_root(fonts, items, a.lo, a.hi, bw32, vh, a.root, bs, root_ext(e), fuel);
+    let hh = sub.height;
+    let oy: u32 = match topo {
+        Some(tv) => addi(cb.y, tv),
+        None => match bot {
+            Some(bv) => addi(cb.y, (cb.h as i64).saturating_sub(bv).saturating_sub(hh as i64)),
+            None => sy,
+        },
+    };
+    let zl = zlayer(e.z_index);
+    add_sub(l, &sub, x, oy, 1, zl, s32(sa(a.lo as u64, 1)), a.fixed);
+    if !a.fixed {
+        let b = add32(oy, hh);
+        if l.height < b {
+            l.height = b;
+        }
+    }
+}
+
+/// `drive` with root style `bs` given (an absolutely positioned element at its used width).
+fn drive_root<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, bs: Style, be: Ext, fuel: u32) -> Layout {
+    if fuel == 0 || lo >= items.len() {
+        return empty();
+    }
+    drive(fonts, items, lo, hi, w, vh, root, bs, be, true, false, 0, fuel - 1)
+}
+
+/// A table cell found by `table`'s scan: its items `lo..hi`, whether it is an element (else
+/// anonymous: the items are its content), its row, column, span and style.
+#[derive(Clone, Copy)]
+struct TCell {
+    lo: usize,
+    hi: usize,
+    el: bool,
+    row: usize,
+    col: usize,
+    span: usize,
+    s: Style,
+    e: Ext,
+}
+
+/// A table row: its element's item (or the table's for an anonymous row) and style.
+#[derive(Clone, Copy)]
+struct TRow {
+    src: usize,
+    el: bool,
+    s: Style,
+    e: Ext,
+}
+
+fn ws_text(t: &[u8]) -> bool {
+    for &b in t {
+        if !is_ws(b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first item from `k` on, at the level of item `k`, that opens a table part (a cell when
+/// `cells_only`) or closes the parent; else `end`.
+fn stray_end(items: &[Item], k: usize, end: usize, cells_only: bool) -> usize {
+    let end = if end < items.len() { end } else { items.len() };
+    let mut next = k;
+    for m in k..end {
+        if m >= next {
+            match opened(&items[m]) {
+                Some((s, _)) => {
+                    let part = if cells_only { s.display == 9 } else { 7 <= s.display && s.display <= 11 };
+                    if part && m > k {
+                        return m;
+                    }
+                    let c = close_of(items, m, end);
+                    next = if c < end { c + 1 } else { end };
+                }
+                None => match &items[m] {
+                    Item::Close => return m,
+                    _ => {}
+                },
+            }
+        }
+    }
+    end
+}
+
+fn span_of(e: &Ext) -> usize {
+    if e.colspan <= 1 {
+        1
+    } else if (e.colspan as usize) < MAXCOLS {
+        e.colspan as usize
+    } else {
+        MAXCOLS
+    }
+}
+
+/// The cells of row `r` (the row element's items `k..c`, `c` its close): cell elements, and
+/// runs of other content as anonymous cells (CSS 2.1 §17.2.1).
+fn t_row(items: &[Item], k: usize, c: usize, ts: Style, te: Ext, r: usize, cells: &mut Vec<TCell>) {
+    let c = if c < items.len() { c } else { items.len() };
+    if k >= c {
+        return;
+    }
+    let mut next = k + 1;
+    let mut col: usize = 0;
+    for m in (k + 1)..c {
+        if m >= next && cells.len() < MAXCELLS {
+            match opened(&items[m]) {
+                Some((s, e)) => {
+                    let cl = close_of(items, m, c);
+                    let after = if cl < c { cl + 1 } else { c };
+                    if s.display == 3 || s.display == 11 {
+                        next = after;
+                    } else if s.display == 9 {
+                        let sp = span_of(&e);
+                        cells.push(TCell { lo: m, hi: after, el: true, row: r, col, span: sp, s, e });
+                        col = if col < MAXCOLS { col.saturating_add(sp) } else { col };
+                        next = after;
+                    } else {
+                        let n = stray_end(items, m, c, true);
+                        cells.push(TCell { lo: m, hi: n, el: false, row: r, col, span: 1, s: ts, e: te });
+                        col = if col < MAXCOLS { col + 1 } else { col };
+                        next = n;
+                    }
+                }
+                None => match &items[m] {
+                    Item::Close => {}
+                    Item::Text(t) => {
+                        if !ws_text(t.as_slice()) {
+                            let n = stray_end(items, m, c, true);
+                            cells.push(TCell { lo: m, hi: n, el: false, row: r, col, span: 1, s: ts, e: te });
+                            col = if col < MAXCOLS { col + 1 } else { col };
+                            next = n;
+                        }
+                    }
+                    _ => {
+                        let n = stray_end(items, m, c, true);
+                        cells.push(TCell { lo: m, hi: n, el: false, row: r, col, span: 1, s: ts, e: te });
+                        col = if col < MAXCOLS { col + 1 } else { col };
+                        next = n;
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// The table's structure (CSS 2.1 §17.2.1): captions, rows (row groups are looked through),
+/// cells; cells outside a row make an anonymous row, other content outside a row an anonymous
+/// row with one anonymous cell; white-space-only text between parts is dropped.
+fn t_scan(items: &[Item], lo: usize, tend: usize, ts: Style, te: Ext, rows: &mut Vec<TRow>, cells: &mut Vec<TCell>, caps: &mut Vec<(usize, usize)>) {
+    let tend = if tend < items.len() { tend } else { items.len() };
+    if lo >= tend {
+        return;
+    }
+    let mut next = lo + 1;
+    let mut anon = false;
+    let mut col: usize = 0;
+    for k in (lo + 1)..tend {
+        if k >= next && cells.len() < MAXCELLS && rows.len() < MAXCELLS {
+            match opened(&items[k]) {
+                Some((s, e)) => {
+                    let c = close_of(items, k, tend);
+                    let after = if c < tend { c + 1 } else { tend };
+                    if s.display == 3 || s.display == 11 {
+                        next = after;
+                    } else if s.display == 10 {
+                        caps.push((k, after));
+                        next = after;
+                        anon = false;
+                    } else if s.display == 7 {
+                        anon = false;
+                    } else if s.display == 8 {
+                        rows.push(TRow { src: k, el: true, s, e });
+                        t_row(items, k, c, ts, te, rows.len().saturating_sub(1), cells);
+                        next = after;
+                        anon = false;
+                    } else if s.display == 9 {
+                        if !anon {
+                            rows.push(TRow { src: lo, el: false, s: ts, e: te });
+                            anon = true;
+                            col = 0;
+                        }
+                        let sp = span_of(&e);
+                        cells.push(TCell { lo: k, hi: after, el: true, row: rows.len().saturating_sub(1), col, span: sp, s, e });
+                        col = if col < MAXCOLS { col.saturating_add(sp) } else { col };
+                        next = after;
+                    } else {
+                        let n = stray_end(items, k, tend, false);
+                        rows.push(TRow { src: lo, el: false, s: ts, e: te });
+                        cells.push(TCell { lo: k, hi: n, el: false, row: rows.len().saturating_sub(1), col: 0, span: 1, s: ts, e: te });
+                        anon = false;
+                        next = n;
+                    }
+                }
+                None => {
+                    let stray = match &items[k] {
+                        Item::Close => false,
+                        Item::Text(t) => !ws_text(t.as_slice()),
+                        _ => true,
+                    };
+                    if stray {
+                        let n = stray_end(items, k, tend, false);
+                        rows.push(TRow { src: lo, el: false, s: ts, e: te });
+                        cells.push(TCell { lo: k, hi: n, el: false, row: rows.len().saturating_sub(1), col: 0, span: 1, s: ts, e: te });
+                        anon = false;
+                        next = n;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A block frag `x, y, w, h` of item `src` at `depth` with the box paint of `s` (none for an
+/// anonymous box), box slot `slot`.
+fn bframe(src: usize, depth: u64, x: u32, y: u32, w: u32, h: u32, s: &Style, e: &Ext, el: bool, slot: usize) -> Frag {
+    let vis = el && !e.hidden;
+    Frag {
+        kind: 0,
+        depth,
+        src,
+        x,
+        y,
+        w,
+        h,
+        cx: add32(x, add32(s.border_left, s.padding_left)),
+        cy: add32(y, add32(s.border_top, s.padding_top)),
+        cw: s32((w as u64).saturating_sub(hpad(*s))),
+        mx0: x,
+        mx1: add32(x, w),
+        want: w,
+        brk: false,
+        key: 0,
+        px: 0,
+        base: 0,
+        color: 0,
+        img: 0,
+        off: 0,
+        len: 0,
+        num: 0,
+        deco: 0,
+        ls: 0,
+        ib: 0,
+        bg: if vis { s.background } else { 0 },
+        bc: if vis { s.border_color } else { 0 },
+        bt: if el { s.border_top } else { 0 },
+        br: if el { s.border_right } else { 0 },
+        bb: if el { s.border_bottom } else { 0 },
+        bl: if el { s.border_left } else { 0 },
+        ov: if el { e.overflow } else { 0 },
+        slot,
+        fl: 0,
+        layer: 0,
+        bfc: 0,
+        nf: 0,
+        fix: false,
+    }
+}
+
+fn bpaint(f: &Frag) -> BoxPaint {
+    BoxPaint { x: f.x, y: f.y, w: f.w, h: f.h, bg: f.bg, bt: f.bt, br: f.br, bb: f.bb, bl: f.bl, bc: f.bc, layer: f.layer, fix: f.fix }
+}
+
+/// Moves frags `a..b` of `l` (and their boxes) `d` px down.
+fn vshift(l: &mut Layout, a: usize, b: usize, d: u32) {
+    if d == 0 {
+        return;
+    }
+    for k in a..b {
+        if k < l.frags.len() {
+            let mut g = l.frags[k];
+            g.y = add32(g.y, d);
+            g.cy = add32(g.cy, d);
+            l.frags[k] = g;
+            if g.kind == 0 && g.slot < l.boxes.len() {
+                let mut p = l.boxes[g.slot];
+                p.y = add32(p.y, d);
+                l.boxes[g.slot] = p;
+            }
+        }
+    }
+}
+
+/// A cell's root block: no margins, the width it is given.
+fn cell_root(s: Style) -> Style {
+    let mut t = root_block(s, None);
+    t.width = auto_len();
+    t.min_width = auto_len();
+    t.max_width = auto_len();
+    t.margin_top = Len { kind: 1, v: 0 };
+    t.margin_bottom = Len { kind: 1, v: 0 };
+    t.margin_left = Len { kind: 1, v: 0 };
+    t.margin_right = Len { kind: 1, v: 0 };
+    t
+}
+
+/// `a * b / c` in u128, cut to 2^40.
+fn muldiv(a: u64, b: u64, c: u64) -> u64 {
+    if c == 0 {
+        return 0;
+    }
+    let v = a as u128 * b as u128 / c as u128;
+    if v > 1099511627776 { 1099511627776 } else { v as u64 }
+}
+
+fn cut40(v: u64) -> u64 {
+    if v > 1099511627776 { 1099511627776 } else { v }
+}
+
+/// The column widths for a table content width `inner` (spacing taken off), from the columns'
+/// least (`cmin`) and preferred (`cmax`) widths: at least the preferred widths, the rest shared
+/// in proportion to them (equally if all are 0); else the least widths plus the room left
+/// shared in proportion to `cmax - cmin`; the rounding remainder to the last column.
+pub(crate) fn distribute(cmin: &[u64], cmax: &[u64], inner: u64) -> Vec<u64> {
+    let n = if cmin.len() < cmax.len() { cmin.len() } else { cmax.len() };
+    let mut out: Vec<u64> = Vec::new();
+    if n == 0 {
+        return out;
+    }
+    let inner = cut40(inner);
+    let mut smin: u64 = 0;
+    let mut smax: u64 = 0;
+    for c in 0..n {
+        smin = cut40(sa(smin, cut40(cmin[c])));
+        smax = cut40(sa(smax, cut40(if cmax[c] < cmin[c] { cmin[c] } else { cmax[c] })));
+    }
+    let mut sum: u64 = 0;
+    for c in 0..n {
+        let lo = cut40(cmin[c]);
+        let hi = cut40(if cmax[c] < cmin[c] { cmin[c] } else { cmax[c] });
+        let v = if inner >= smax {
+            let extra = inner - smax;
+            if smax > 0 { cut40(sa(hi, muldiv(extra, hi, smax))) } else { cut40(sa(hi, extra / n as u64)) }
+        } else if inner > smin && smax > smin {
+            cut40(sa(lo, muldiv(inner - smin, ss(hi, lo), smax - smin)))
+        } else {
+            lo
+        };
+        sum = cut40(sa(sum, v));
+        out.push(v);
+    }
+    if sum < inner && inner >= smin {
+        let k = n - 1;
+        if k < out.len() {
+            out[k] = cut40(sa(out[k], inner - sum));
+        }
+    }
+    out
+}
+
+/// Lays out the table opened at item `lo` (CSS 2.1 §17, automatic layout; README "Tables"):
+/// captions above the table box, then the box with its rows of cells. The result's origin is
+/// the table's border box (captions above it included); its width is the table box's.
+fn table<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, cw: u32, vh: u32, root: Style, fuel: u32) -> Layout {
+    let end = if hi < items.len() { hi } else { items.len() };
+    if lo >= end || fuel == 0 {
+        return empty();
+    }
+    let (ts, te) = match opened(&items[lo]) {
+        Some(p) => p,
+        None => return empty(),
+    };
+    let tend = close_of(items, lo, end);
+    let mut rows: Vec<TRow> = Vec::new();
+    let mut cells: Vec<TCell> = Vec::new();
+    let mut caps: Vec<(usize, usize)> = Vec::new();
+    t_scan(items, lo, tend, ts, te, &mut rows, &mut cells, &mut caps);
+    let mut ncol: usize = 0;
+    for c in cells.as_slice() {
+        let e = if c.col < MAXCOLS && c.span <= MAXCOLS { c.col + c.span } else { MAXCOLS };
+        if ncol < e {
+            ncol = e;
+        }
+    }
+    if ncol > MAXCOLS {
+        ncol = MAXCOLS;
+    }
+    let sp = te.bspace as u64;
+    let cw64 = cw as u64;
+    let tt = ts_of(fonts, ts, te);
+    // Each cell's least width (laid out at width 0: its widest unbreakable piece) and preferred
+    // width (`fit_w`: its lines unbroken); a px `width` is a floor for both.
+    let mut mins: Vec<u64> = Vec::new();
+    let mut maxs: Vec<u64> = Vec::new();
+    for c in cells.as_slice() {
+        let l = drive(fonts, items, c.lo, c.hi, 0, vh, ts, cell_root(c.s), root_ext(c.e), c.el, false, 0, fuel - 1);
+        let pad = if c.el { hpad(c.s) } else { 0 };
+        let mut m1: u64 = 0;
+        for f in l.frags.as_slice() {
+            let root_frag = c.el && f.kind == 0 && f.src == c.lo;
+            if f.kind != 1 && !root_frag {
+                let r = f.x as u64 + f.w as u64;
+                if m1 < r {
+                    m1 = r;
+                }
+            }
+        }
+        let rpad = if c.el { c.s.padding_right as u64 + c.s.border_right as u64 } else { 0 };
+        let mut mn = cut40(sa(m1, rpad));
+        if mn < pad {
+            mn = pad;
+        }
+        let mut mx = if c.el {
+            if c.lo < c.hi && c.hi <= items.len() {
+                cut40(sa(fit_w(fonts, ts_of(fonts, c.s, c.e), cw64, &items[c.lo + 1..c.hi]), pad))
+            } else {
+                pad
+            }
+        } else if c.lo < c.hi && c.hi <= items.len() {
+            fit_w(fonts, tt, cw64, &items[c.lo..c.hi])
+        } else {
+            0
+        };
+        if c.el && c.s.width.kind == 1 {
+            let wv = cut40(sa(used_w(c.s, cw64), pad));
+            if mn < wv {
+                mn = wv;
+            }
+            mx = wv;
+        }
+        if mx < mn {
+            mx = mn;
+        }
+        mins.push(mn);
+        maxs.push(mx);
+    }
+    // Column least and preferred widths: single-column cells first, then spanning cells add
+    // what they lack, shared equally (the remainder to their last column).
+    let mut cmin: Vec<u64> = Vec::new();
+    let mut cmax: Vec<u64> = Vec::new();
+    for _c in 0..ncol {
+        cmin.push(0);
+        cmax.push(0);
+    }
+    let mut k: usize = 0;
+    for c in cells.as_slice() {
+        if c.span == 1 && c.col < cmin.len() && c.col < cmax.len() && k < mins.len() && k < maxs.len() {
+            if cmin[c.col] < mins[k] {
+                cmin[c.col] = mins[k];
+            }
+            if cmax[c.col] < maxs[k] {
+                cmax[c.col] = maxs[k];
+            }
+        }
+        k = k.saturating_add(1);
+    }
+    let mut k2: usize = 0;
+    for c in cells.as_slice() {
+        if c.span > 1 && k2 < mins.len() && k2 < maxs.len() {
+            let a = c.col;
+            let b = if c.col < MAXCOLS && c.span <= MAXCOLS && c.col + c.span < ncol { c.col + c.span } else { ncol };
+            if a < b {
+                let mut hmin: u64 = 0;
+                let mut hmax: u64 = 0;
+                for j in a..b {
+                    if j < cmin.len() && j < cmax.len() {
+                        hmin = cut40(sa(hmin, cmin[j]));
+                        hmax = cut40(sa(hmax, cmax[j]));
+                    }
+                }
+                let gaps = cut40((b - a - 1) as u64 * sp);
+                hmin = cut40(sa(hmin, gaps));
+                hmax = cut40(sa(hmax, gaps));
+                let n = (b - a) as u64;
+                if mins[k2] > hmin {
+                    let d = mins[k2] - hmin;
+                    for j in a..b {
+                        if j < cmin.len() {
+                            cmin[j] = cut40(sa(sa(cmin[j], d / n), if j + 1 == b { d % n } else { 0 }));
+                        }
+                    }
+                }
+                if maxs[k2] > hmax {
+                    let d = maxs[k2] - hmax;
+                    for j in a..b {
+                        if j < cmax.len() {
+                            cmax[j] = cut40(sa(sa(cmax[j], d / n), if j + 1 == b { d % n } else { 0 }));
+                        }
+                    }
+                }
+            }
+        }
+        k2 = k2.saturating_add(1);
+    }
+    let mut smin: u64 = 0;
+    let mut smax: u64 = 0;
+    for j in 0..ncol {
+        if j < cmin.len() && j < cmax.len() {
+            if cmax[j] < cmin[j] {
+                cmax[j] = cmin[j];
+            }
+            smin = cut40(sa(smin, cmin[j]));
+            smax = cut40(sa(smax, cmax[j]));
+        }
+    }
+    let nsp = if ncol > 0 { cut40((ncol as u64 + 1) * sp) } else { 0 };
+    let minsum = cut40(sa(smin, nsp));
+    let maxsum = cut40(sa(smax, nsp));
+    let tpad = hpad(ts);
+    let used = cut40(sa(sa(mlv(ts, cw64), mrv(ts, cw64)), tpad));
+    let avail = if cw64 > used { cw64 - used } else { 0 };
+    let wc = if !is_auto(ts.width) {
+        let u = used_w(ts, cw64);
+        if u < minsum { minsum } else { u }
+    } else {
+        let m = if maxsum < avail { maxsum } else { avail };
+        if m < minsum { minsum } else { m }
+    };
+    let inner = if wc > nsp { wc - nsp } else { 0 };
+    let colw = distribute(cmin.as_slice(), cmax.as_slice(), inner);
+    // Column left edges, from the table's content left edge.
+    let mut colx: Vec<u64> = Vec::new();
+    let mut x: u64 = sp;
+    for j in 0..ncol {
+        colx.push(x);
+        let cwj = if j < colw.len() { colw[j] } else { 0 };
+        x = cut40(sa(sa(x, cwj), sp));
+    }
+    let bw = s32(sa(wc, tpad));
+    let mut out = empty();
+    let mut y: u32 = 0;
+    for cp in caps.as_slice() {
+        if cp.0 < items.len() {
+            match opened(&items[cp.0]) {
+                Some((s, e)) => {
+                    let l = drive(fonts, items, cp.0, cp.1, bw, vh, ts, root_block(s, None), root_ext(e), true, false, 0, fuel - 1);
+                    add_sub(&mut out, &l, 0, y, 0, 0, s32(sa(lo as u64, 1)), false);
+                    y = add32(y, l.height);
+                }
+                None => {}
+            }
+        }
+    }
+    let y0 = y;
+    let tslot = out.boxes.len();
+    out.boxes.push(BoxPaint { x: 0, y: 0, w: 0, h: 0, bg: 0, bt: 0, br: 0, bb: 0, bl: 0, bc: 0, layer: 0, fix: false });
+    let bl = add32(ts.border_left, ts.padding_left);
+    let bt = add32(ts.border_top, ts.padding_top);
+    let sp32 = s32(sp);
+    let mut ry: u32 = add32(add32(y0, bt), if rows.len() > 0 { sp32 } else { 0 });
+    let mut r: usize = 0;
+    for row in rows.as_slice() {
+        let rslot = out.boxes.len();
+        out.boxes.push(BoxPaint { x: 0, y: 0, w: 0, h: 0, bg: 0, bt: 0, br: 0, bb: 0, bl: 0, bc: 0, layer: 0, fix: false });
+        let mut rh: u32 = 0;
+        let mut done: Vec<(usize, usize, u32, u8, bool, usize)> = Vec::new();
+        for c in cells.as_slice() {
+            if c.row == r && c.col < ncol {
+                let b = if c.span <= MAXCOLS && c.col + c.span < ncol { c.col + c.span } else { ncol };
+                let mut wk: u64 = 0;
+                for j in c.col..b {
+                    if j < colw.len() {
+                        wk = cut40(sa(wk, colw[j]));
+                    }
+                }
+                if b > c.col {
+                    wk = cut40(sa(wk, ((b - c.col - 1) as u64).saturating_mul(sp)));
+                }
+                let cx = if c.col < colx.len() { colx[c.col] } else { 0 };
+                let l = drive(fonts, items, c.lo, c.hi, s32(wk), vh, ts, cell_root(c.s), root_ext(c.e), c.el, false, 0, fuel - 1);
+                let fa = out.frags.len();
+                add_sub(&mut out, &l, add32(bl, s32(cx)), ry, 2, 0, s32(sa(lo as u64, 1)), false);
+                let fb = out.frags.len();
+                done.push((fa, fb, l.height, c.e.valign, c.el, c.lo));
+                if rh < l.height {
+                    rh = l.height;
+                }
+            }
+        }
+        if row.el && row.s.height.kind == 1 && rh < row.s.height.v {
+            rh = row.s.height.v;
+        }
+        for d in done.as_slice() {
+            let ch = if d.2 < rh { d.2 } else { rh };
+            let off = if d.3 == 2 { (rh - ch) / 2 } else if d.3 == 3 { rh - ch } else { 0 };
+            let mut q = d.1;
+            if d.4 {
+                for k in d.0..d.1 {
+                    if k < out.frags.len() && out.frags[k].kind == 0 && out.frags[k].src == d.5 && q == d.1 {
+                        q = k;
+                    }
+                }
+            }
+            if q < d.1 {
+                vshift(&mut out, d.0, q, off);
+                vshift(&mut out, q + 1, d.1, off);
+                if q < out.frags.len() {
+                    let mut g = out.frags[q];
+                    g.h = rh;
+                    out.frags[q] = g;
+                    if g.slot < out.boxes.len() {
+                        let mut p = out.boxes[g.slot];
+                        p.h = rh;
+                        out.boxes[g.slot] = p;
+                    }
+                }
+            } else {
+                vshift(&mut out, d.0, d.1, off);
+            }
+        }
+        let rw = s32(if wc > 2 * sp { wc - 2 * sp } else { 0 });
+        let rf = bframe(row.src, 1, add32(bl, sp32), ry, rw, rh, &row.s, &row.e, row.el, rslot);
+        if rslot < out.boxes.len() {
+            out.boxes[rslot] = bpaint(&rf);
+        }
+        out.frags.push(rf);
+        ry = add32(add32(ry, rh), sp32);
+        r = r.saturating_add(1);
+    }
+    let top_c = add32(y0, bt);
+    let content = if ry > top_c { ry - top_c } else { 0 };
+    let mut bh = add32(add32(bt, content), add32(ts.padding_bottom, ts.border_bottom));
+    if ts.height.kind == 1 {
+        let hv = add32(ts.height.v, s32(vpad(ts)));
+        if bh < hv {
+            bh = hv;
+        }
+    }
+    let tf = bframe(lo, 0, 0, y0, bw, bh, &ts, &te, true, tslot);
+    if tslot < out.boxes.len() {
+        out.boxes[tslot] = bpaint(&tf);
+    }
+    out.frags.push(tf);
+    out.height = add32(y0, bh);
+    out
+}
