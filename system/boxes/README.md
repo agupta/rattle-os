@@ -386,6 +386,81 @@ On the model's random pages 36 of 200 wave-56 seeds change (pages with tables af
 positioned boxes ending below the page); the model and the demo agree on all of them (0 frags
 differ on 260 pages).
 
+## Wave 63 (boxcover): what changed
+
+A proof wave: no behaviour changed (the code gained thin wrappers `f` → `f_go` so that clauses
+can be stated on internal functions; the layout, the model and every pixel are as in wave 59).
+
+**Item 1, `covered` on every page.** `specs/Visible.antt` defines **`visible_full items`**, the
+visible text of a page in the order the layout shows it:
+
+- within a run (a block flow, a cell, a caption, an inline-block, a positioned box), document
+  order, white space dropped as in `visible`, text inside `display: none` skipped (`vsk`);
+- an inline-block's or inline-table's text at its placeholder, i.e. where its token is in the
+  outer run (`vr_new` kinds 1 and 5);
+- a table's (block or inline) text in place of the table: its captions first (in document order),
+  then its cells row by row, each row's cells in document order (`table_text`, `sc_text`: the
+  order `t_scan` makes them);
+- an absolutely positioned or fixed box's text after the text of the run it is declared in, in
+  the order they were met (`abs_text`, what `place_abss` appends);
+- relatively positioned boxes and floats keep their place (they are in the flow);
+- on a plain page `visible_full items = visible items`.
+
+`layout_full` gains clause **`text`**: `result.text ≡ specs.visible_full items.now`, theorem
+`layout_full-text` (`lemmas/Text.antt`, ~780 lines): by induction on the fuel (`drive-vt`), each
+driver step simulated on a small projection of its state (`PD`: text read, skip depth, next item,
+pending positioned boxes) and lifted through `rfold` (`rfold-comm`); `finish`, `splice`,
+`place_rels` keep the text; `place_abss` appends each box's run text; a table's text is its
+captions' and cells' run texts (`table-vt`). With the wave-59 clause `words` this gives the
+coverage statement **`words_text result.text result.frags ≡ specs.visible_full items`** on every
+page (render chains them, see `system/render/README.md`).
+
+**Item 2, placed pieces** (clauses on the internal functions that place them; `layout_full`'s
+result has no record of cells, rows or which frags a positioned box owns, so the pieces are
+stated where those exist):
+
+- (b) tables: `t_scan` clause **`cols`** (`RowCols` and `SpanOk`, `specs/Tables.antt`): a cell
+  after another of the same row in the scan starts at or right of its column, and at or right of
+  the column after its span while its column is below 256; each cell spans 1 to 256 columns
+  (theorem `scan-cols`, `lemmas/Table.antt`, invariant `SI`/`RI` through `ts_step`/`tr_step`).
+  With wave 59's `cells-apart` this gives **`scan-cells-apart`**: two cells of a row of the scan,
+  in a column below `t_ncol`, get slots (`t_colx` at the column, width `rc_wk` up to `span_b`,
+  what `row_cell` uses) with the first one's right edge plus the border spacing at or left of the
+  second one's left edge (positions below 2^40): the cells of a row are disjoint and apart by the
+  spacing. `distribute` clause **`fills`**: with n > 0 columns whose least widths sum to at most
+  the inner width (after `cut40`), the widths sum to at least the inner width
+  (`distribute-covers`; equal to it when the widths before the fix-up were below it,
+  `dist_fix-covers`). `row_one` clause **`ordered`** (`RowAt`): the row's frame is the last frag
+  added, at the running y, and the next row's y is that frame's y + height + spacing (below
+  2^32 - 1): rows are ordered and apart by the spacing (`row_one-at`).
+- (c) positioned boxes: `place_rel` clause **`moved`** (`RelMoved`): a relatively positioned box
+  element's frag and the frags inside it (the deeper ones before it, `tlo`) are moved by
+  (`rel_dx`, `rel_dy`), its offsets (`left`, else minus `right`, of the containing block's width;
+  `top`, else minus `bottom`), into its layer, and every other frag stays (`place_rel-moved`);
+  `shift_range` clause **`moved`** (`ShiftedIn`: frags a..b-1 moved by `shf`, the others kept;
+  `shift_range-in`). `abs_x` clauses **`left_at`** (`left` = L px: the border box starts at the
+  containing block's padding edge + L + the left margin) and **`right_at`** (`left` auto,
+  `right` = R px, R + right margin + border box width ≤ the containing block's width: the border
+  box ends R px and the right margin left of its right padding edge), below 2^32 - 1
+  (CSS 2.1 §10.3.7; `abs_x-left`, `abs_x-right`); `abs_u` clause **`width`**: a given `width` is
+  the used width. Fixed boxes: `layout_full` does not read the scroll position, so a fixed frag's
+  place does not depend on it; `fixup-hits` (`lemmas/Moves.antt`): scrolled `sy` down, the page
+  point (x, y + sy) hits a fixed frag in page coordinates (`fixup`) just when the viewport point
+  (x, y) hits it as laid out (its bottom + sy below 2^32).
+- inline-blocks: `nest` clause **`baseline`** (`NestBase`): an inline-block's baseline is its
+  nested run's last line box's (`last_base`), or its bottom when `overflow` is not visible; an
+  inline-table's is its last line box's below its top margin (CSS 2.1 §10.8.1; `nest-base`).
+- Not proved: (a) that an inline-block's nested frags lie inside its kind 7 frame, and the
+  `fills` upper half and "cells inside the table's content box" in (b), and (d) `Placed`/
+  `FloatsOk`/`LinesClear` for the outer run with placeholders and for nested runs. All need a
+  placement invariant for `drive`'s output (frags inside `[0, w]` of the run, lines clear of
+  floats) carried through `dflow`'s steps (`dstep`, the `d_*` functions, `push_token`, `splice`,
+  `place_abss`); wave 59's `Inv`/`Placed` is stated for the machine alone (`layout`). See "What
+  is not established".
+
+Recursion sizes of the `drive` cycle were rescaled from `16 f + k` to `32 f + 2k` (driver
+`32 * fuel`) to make room for `row_one_go` and `nest_go`.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -492,6 +567,22 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
 Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's level is a forest
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
+
+### The theorems' wording, wave 59 → wave 63
+
+| clause | wave 59 | wave 63 |
+|---|---|---|
+| `layout_full`: text | did not exist | `result.text ≡ specs.visible_full items` (no premise) |
+| `layout_full`: first clause, plain, placed, covered, floats, clear, words | as stated | unchanged (`covered` keeps its `plain` premise; `words` + `text` give the premise-free coverage) |
+| `t_scan`: cols | did not exist | `RowCols result.cells × AllCells SpanOk result.cells` |
+| `distribute`: fills | did not exist | `0 < dn cmin cmax → dsum cmin cmax (dn …) false ≤ cut40 inner → cut40 inner ≤ colsum result 0 (dn …)` |
+| `row_one`: ordered | did not exist | `RowAt acc result sp` |
+| `place_rel`: moved | did not exist | `RelMoved l.old l.new r e` |
+| `shift_range`: moved | did not exist | `a ≤ b → ShiftedIn dx dy zl a b l.old.frags l.new.frags` |
+| `abs_x`: left_at, right_at | did not exist | as above (`result ≡ cb.x + L + ml`; `result ≡ cb.x + cb.w - R - mr - bw`) |
+| `abs_u`: width | did not exist | `is_auto s.width ≡ false → result ≡ used_w s cw` |
+| `nest`: baseline | did not exist | `NestBase k e result` |
+| every other clause | as stated | unchanged |
 
 ### The theorems' wording, wave 56 → wave 59
 
@@ -639,10 +730,10 @@ formatting context's root).
   the same layer paints in document order.
 - **Clearance and containment are not theorems** (see "only tested"), nor is "a block
   formatting context's box misses the floats of its context".
-- **Wave 56 features, wave 59 state**: `layout_full ≡ specs.layout_full` on every page and the
-  words tile the text (`words`), but placement (`Placed`, `FloatsOk`, `LinesClear` with nested
-  runs) and the identity of the text (which bytes, in document order) are proved for plain pages
-  only (see "only tested").
+- **Wave 56 features, wave 63 state**: `layout_full ≡ specs.layout_full` on every page, the
+  words tile the text (`words`) and the text is `visible_full` (`text`, wave 63), but placement
+  (`Placed`, `FloatsOk`, `LinesClear` with nested runs) is proved for plain pages only (see
+  "only tested").
 - **Tables, missing**: `rowspan` (cells span one row), `border-collapse` (always separate),
   `table-layout: fixed` (always automatic), `vertical-align: baseline` for cells (laid out as
   top), percentage cell/column widths (auto), `<col>` widths (columns are skipped), caption
@@ -661,7 +752,19 @@ formatting context's root).
 - **Inline-block, simplifications**: its preferred width uses `fl_u` (the float rule, with its
   simplifications above); its baseline is its last line's in layer 0; `vertical-align` lengths
   are absent.
-- **Negative margins: missing** (boxes' `Len` has no sign; render maps negative margins to 0).
+- **Wave 63, not proved**: placement on non-plain pages (`Placed`, `FloatsOk`, `LinesClear` for
+  the outer run with placeholders and for nested runs, item 2(d)); an inline-block's nested frags
+  inside its frame (item 2(a)); that a table's cells lie inside its content box and that the
+  column widths sum to at most the inner width (the upper half of `fills`: it needs
+  `Σ floor(a_i k / s) ≤ floor(Σ a_i k / s)` through `dcols`' `cut40`/`sa`/`muldiv` saturations);
+  cell line boxes inside their cell. The obstacle for all but the `fills` half is the same: no
+  placement invariant for `drive`'s output (frags inside `[0, w]`) exists; it would have to be
+  carried through every driver step (`dstep`'s `d_*` cases, `push_token`'s 0 × 0 token, `splice`,
+  `place_rels`, `place_abss`) and through `drive`'s fuel induction as `drive-vt` does for the text.
+- **Negative margins: missing** (boxes' `Len` has no sign; render maps negative margins to 0;
+  wave 63 item 4 not done: the block machine `step` that both `layout_with` and `layout_full`
+  use would need signed (biased) margins, and `layout_with`'s unconditional `placed`, `covered`,
+  `floats`, `clear` theorems would have to be re-proved or restated).
   **Floated `img`** (wave 56 item 5): done in render, not here: a floated `img` becomes a
   floated block wrapper (the image's margins, its own size auto, no padding or borders) holding
   the `Img` with its margins zeroed, so boxes' float rules apply unchanged.
@@ -770,6 +873,28 @@ speaks of it: T1 in both (`cx_step` and the code without the spacing after each 
 in `cx-run` (`lemmas/Geom.antt`, which `colx-at` and `cells-apart` use); T2 and T3 in both would
 build (no theorem states relative offsets or inline-block baselines; not run).
 
+Wave 63 (each a change of code and spec together unless marked, so `≡ spec` still holds; checked
+with `tools/rbuild run //boxes:boxes.dev -- --only <goal prefix>`, then reverted; script
+`mut/run.py` in the scratch directory):
+
+| mutation | theorem | result |
+|---|---|---|
+| text: an inline-block's nested text not appended (`atom_run`) | `layout_full` `text` | fails, first in wave 59's `lemmas/Full.antt` (the words' tiling, `CovP (atom_run …)`) |
+| vis_order (spec only): `visible_full` reads a table's rows before its captions | `layout_full` `text` | fails: `table-vt` (`lemmas/Text.antt`) |
+| vis_fuel (spec only): `visible_full` with fuel 23 instead of 24 | `layout_full` `text` | fails: `layout_full-text` |
+| cols: `col_add` does not advance the column | `t_scan` `cols` | fails: `cell-snoc` (`lemmas/Table.antt`) |
+| fills: `dist_fix` never fixes up | `distribute` `fills` | fails: `dist_fix-covers` |
+| ordered: the next row starts at `ry + sp` (row height dropped) | `row_one` `ordered` | fails: `row_one-at`, and wave 59's `row_one-y` |
+| moved: `shift_frag` skips frag 0 | `shift_range` `moved` | fails: `shift_frag-in` (and the wave 59 tiling and text lemmas) |
+| left_at: `abs_x` drops the left margin | `abs_x` `left_at` | fails: `abs_x-left` |
+| right_at: `abs_x` drops the right margin | `abs_x` `right_at` | fails: `abs_x-right` |
+| width: a given width is `used_w + 1` | `abs_u` `width` | fails: `abs_u-width` |
+| T2 (wave 59): `place_rel` calls `shift_tree(l, q, 0, 0, zl)`, in code and spec | `place_rel` `moved` | fails: `place_rel-moved` (wave 59: built) |
+| T3 (wave 59): an inline-block's baseline is its bottom, in code and spec | `nest` `baseline` | fails: `nest-base` (wave 59: built) |
+
+So wave 59's T2 and T3 changed in both code and spec, which built in wave 59, now fail; T1 in
+both already failed in wave 59 (`cx-run`).
+
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
 css (`system/css`) computes per element: `color`, `background`, `weight`, `italic`,
@@ -839,11 +964,15 @@ and `auto` for margins; `padding-top/right/bottom`; borders; `box-sizing`; `line
   tables, positioning), `hit.rt`, `paint.rt`, `tests.rt`.
 - `specs/`: `Compose` (wave 56: `new_st`, `new_it`, `plain`), `Metrics` (`FM`, `console_fm`, `key_of`), `Fonts` (`fpick`, `fontset_fm`), `Width`,
   `Inline`, `Flow` (the machine), `Float` (wave 53: `band`, `fl_x`, `fok`, `cbot`), `Geometry`
-  (`Placed`, `FloatsOk`, `LinesClear`), `Cover` (`visible`, `words_text`), `Hit`,
+  (`Placed`, `FloatsOk`, `LinesClear`), `Cover` (`visible`, `words_text`), `Visible` (wave 63:
+  `visible_full`), `Tables` (wave 63: `RowCols`, `RowAt`, `ShiftedIn`, `RelMoved`, `NestBase`), `Hit`,
   `Paint` (`blend`, `mask_px`, `pic_px`, `paint_all`).
 - `lemmas/`: `Line` (line facts), `Room` (wave 53: facts about the room floats leave), `Block`
   (`width-fits`, `Inv`, `layout-placed`), `Cover` (`layout-covered`), `Clear` (wave 53:
-  `layout-floats`, `layout-clear`), `Paint` (`hit-deepest`, `allin-snoc`, `painted-here`).
+  `layout-floats`, `layout-clear`), `Paint` (`hit-deepest`, `allin-snoc`, `painted-here`),
+  `Full`/`Geom` (wave 59), `Text` (wave 63: `layout_full-text`), `Table` (wave 63: `scan-cols`,
+  `scan-cells-apart`, `distribute-covers`, `row_one-at`), `Moves` (wave 63: `shift_range-in`,
+  `place_rel-moved`, `abs_x-right`, `nest-base`, `fixup-hits`).
 - `proofs/`: loop invariants and the clause answers (`Paint.antt`: the blending column steps).
 - `demo/`: `boxes_demo OUT.ppm [DIR/ | SEED]`: the sample page in the console font, in the DejaVu
   faces of DIR (e.g. `system/font/data/`), or a random page.
