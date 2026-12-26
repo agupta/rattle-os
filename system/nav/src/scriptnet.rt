@@ -266,11 +266,16 @@ fn script_cookie(jar: &mut jar::Jar, now: u64, u: &[u8], t: &[u8]) -> bool {
 /// GET, HEAD, POST, PUT, DELETE and PATCH (wave 40; wave 38 had GET and POST), a body with GET
 /// or HEAD, another origin, a header line that is not a header or names one scripts may not set
 /// (wave 40: `fetch::forbidden`; wave 38 had an allow-list and sent none), too many waiting
-/// (`waiting`).
+/// (`waiting`). HEAD is refused (the response parser has no HEAD framing).
 fn refusal(page: &[u8], r: &dom::Req, waiting: usize) -> Vec<u8> {
     let u = resolve(page, r.url.as_slice());
     if verb_of(r.method.as_slice()).is_none() {
         return copy(b"method not allowed");
+    }
+    // The response parser frames every response by its headers, which a HEAD response's
+    // Content-Length does not describe: HEAD is refused until it frames one.
+    if eq(r.method.as_slice(), b"HEAD") {
+        return copy(b"HEAD is not supported");
     }
     if r.body.len() > 0 && (eq(r.method.as_slice(), b"GET") || eq(r.method.as_slice(), b"HEAD")) {
         return copy(b"a GET or HEAD request has no body");
@@ -290,8 +295,12 @@ fn refusal(page: &[u8], r: &dom::Req, waiting: usize) -> Vec<u8> {
 /// One round of `script_net` on the page's scripts `sc` (page address `page`, the session's
 /// jar and clock): cookies set go into `jar`, requests are accepted onto `reqs` or refused
 /// (answered as failed, logged, counted in `turn.refused`), what was asked goes on `turn.ask`.
-/// Returns whether the jar took a cookie and whether any request was refused.
-fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, now: u64, reqs: &mut Vec<NetReq>, page: &[u8], turn: &mut ScriptTurn) -> (bool, bool) {
+/// Wave 40: a GET (no body, method GET) that the session's HTTP cache answers (`Cache::lookup`
+/// gives a hit: a response stored for its address within its freshness lifetime, from TLS for an
+/// `https:` address) is answered at once with it, without a fetch.
+/// Returns whether the jar took a cookie and whether any request was refused or answered from
+/// the cache.
+fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, cache: &fetch::Cache, now: u64, reqs: &mut Vec<NetReq>, page: &[u8], turn: &mut ScriptTurn) -> (bool, bool) {
     let net = dom::take_net(&mut sc.engine);
     let mut took = false;
     for t in net.sets.as_slice() {
@@ -326,6 +335,19 @@ fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, now: u64, reqs: &mut 
             };
             // A body whose script gave no type is text (the Fetch standard's type for a string).
             let ctype = if post && ctype.len() == 0 && r.body.len() > 0 { copy(b"text/plain;charset=UTF-8") } else { ctype };
+            if !post && verb == 0 {
+                let u = resolve(page, r.url.as_slice());
+                match cache.lookup(u.as_slice(), crate::session::clock_of(now), crate::session::is_https(u.as_slice())) {
+                    fetch::Lookup::Hit(c) => {
+                        let hs = header_lines(c.headers.as_slice());
+                        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+                        let _ = dom::net_done(&mut sc.engine, r.id, c.status as usize, hs.as_slice(), c.body.as_slice(), u.as_slice(), b"", &mut sc.errors);
+                        any = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             reqs.push(NetReq { id: r.id, post, url: r.url, body: r.body, verb, ctype, headers });
             continue;
         }
@@ -380,7 +402,7 @@ impl Session {
         let mut fuel: usize = 8;
         while fuel > 0 {
             fuel -= 1;
-            let (took, any) = net_round(&mut sc, &mut jar, self.now, &mut reqs, page.as_slice(), &mut turn);
+            let (took, any) = net_round(&mut sc, &mut jar, &self.cache, self.now, &mut reqs, page.as_slice(), &mut turn);
             cookies = cookies || took;
             if !any {
                 break;

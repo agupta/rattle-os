@@ -17,6 +17,10 @@ a body cut short of its Content-Length (the server closes: a TypeError, never a 
 chunked body cut before its last chunk (the same); a 204.
 Redirects (item 3): a chain 302, 301, 307 to a final page; a loop (refused after five hops, the
 server sees six requests); a POST answered by a 303 (the GET that follows has no body).
+Cache (item 4): a response with max-age is answered again from the cache (no request); one with
+no-cache and an ETag is asked for again with If-None-Match, and the server's 304 gives the stored
+body; one with only Last-Modified the same with If-Modified-Since; no-store and Vary: Cookie are
+fetched each time.
 """
 import gzip, importlib.util, os, re, socket, subprocess, sys, threading, time, zlib
 sys.dont_write_bytecode = True
@@ -64,7 +68,17 @@ var steps = [
   function () { return fetch("/h/empty").then(text); },
   function () { return fetch("/h/r1").then(function (r) { return r.text().then(function (t) { return r.status + " " + t + " at " + r.url; }); }); },
   function () { return fetch("/h/loop").then(text, fails); },
-  function () { return fetch("/h/r303", { method: "POST", body: "p=1" }).then(text); }
+  function () { return fetch("/h/r303", { method: "POST", body: "p=1" }).then(text); },
+  function () { return fetch("/h/c-age").then(text); },
+  function () { return fetch("/h/c-age").then(text); },
+  function () { return fetch("/h/c-etag").then(text); },
+  function () { return fetch("/h/c-etag").then(text); },
+  function () { return fetch("/h/c-mod").then(text); },
+  function () { return fetch("/h/c-mod").then(text); },
+  function () { return fetch("/h/c-nostore").then(text); },
+  function () { return fetch("/h/c-nostore").then(text); },
+  function () { return fetch("/h/c-vary").then(text); },
+  function () { return fetch("/h/c-vary").then(text); }
 ];
 function next(i) {
   if (i >= steps.length) { log("h done"); return; }
@@ -89,8 +103,25 @@ def answer(status, body, extra=b"", ctype=b"text/plain"):
     return b"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n%s\r\n" % (status, ctype, len(body), extra) + body
 
 
-def respond(method, path, body):
+MODIFIED = b"Thu, 01 Jan 2026 00:00:00 GMT"
+
+
+def respond(method, path, body, head=b""):
     """The bytes to send for a request, and whether to close at once (a cut body)."""
+    if path == "/h/c-age":
+        return answer(b"200 OK", b"age", b"Cache-Control: max-age=600\r\n"), False
+    if path == "/h/c-etag":
+        if b'\r\nIf-None-Match: "v1"\r\n' in head:
+            return b'HTTP/1.1 304 Not Modified\r\nETag: "v1"\r\n\r\n', False
+        return answer(b"200 OK", b"etag", b'Cache-Control: no-cache\r\nETag: "v1"\r\n'), False
+    if path == "/h/c-mod":
+        if b"\r\nIf-Modified-Since: " + MODIFIED + b"\r\n" in head:
+            return b"HTTP/1.1 304 Not Modified\r\n\r\n", False
+        return answer(b"200 OK", b"mod", b"Last-Modified: " + MODIFIED + b"\r\n"), False
+    if path == "/h/c-nostore":
+        return answer(b"200 OK", b"nostore", b"Cache-Control: no-store, max-age=600\r\n"), False
+    if path == "/h/c-vary":
+        return answer(b"200 OK", b"vary", b"Cache-Control: max-age=600\r\nVary: Cookie\r\n"), False
     if path == "/h/page.html":
         return answer(b"200 OK", PAGE, ctype=b"text/html"), False
     if path == "/h/echo":
@@ -166,7 +197,7 @@ class Server:
             parts = data.split(b" ")
             method = parts[0] if parts else b""
             path = parts[1].decode() if len(parts) >= 2 else ""
-            out, cut = respond(method, path, rest)
+            out, cut = respond(method, path, rest, head + b"\r\n")
             conn.sendall(out)
             if cut:
                 conn.shutdown(socket.SHUT_RDWR)
@@ -203,6 +234,10 @@ REQUESTS = [
     get(b"/h/r1"), get(b"/h/r2"), get(b"/h/r3"), get(b"/h/final"),
 ] + [get(b"/h/loop")] * 6 + [
     with_body(b"POST", b"/h/r303", b"text/plain;charset=UTF-8", b"p=1"), get(b"/h/final"),
+    get(b"/h/c-age"),
+    get(b"/h/c-etag"), get(b"/h/c-etag", b'If-None-Match: "v1"\r\n'),
+    get(b"/h/c-mod"), get(b"/h/c-mod", b"If-Modified-Since: " + MODIFIED + b"\r\n"),
+    get(b"/h/c-nostore"), get(b"/h/c-nostore"), get(b"/h/c-vary"), get(b"/h/c-vary"),
 ]
 
 T = "%d %s...%s" % (len(TEXT), TEXT[:20].decode(), TEXT[-10:].decode())
@@ -225,6 +260,16 @@ CONSOLE = [
     "h 15: 200 final at %s/h/final" % SITE,
     "h 16: failed TypeError",
     "h 17: 200 final",
+    "h 18: 200 age",
+    "h 19: 200 age",
+    "h 20: 200 etag",
+    "h 21: 200 etag",
+    "h 22: 200 mod",
+    "h 23: 200 mod",
+    "h 24: 200 nostore",
+    "h 25: 200 nostore",
+    "h 26: 200 vary",
+    "h 27: 200 vary",
     "h done",
 ]
 
