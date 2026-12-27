@@ -32,8 +32,8 @@ heard of, one modern machine (x86-64, under QEMU for now).
 
 | | |
 |---|---|
-| Rattle code | ~201,000 lines across 50 crates |
-| Specs and proofs (AnTT) | ~124,000 lines |
+| Rattle code | ~213,000 lines across 50 crates |
+| Specs and proofs (AnTT) | ~128,000 lines |
 | Unverified nucleus (C + assembly) | 1,427 lines |
 | Tests | 44 proof-and-unit suites, 100 end-to-end tests that boot the OS in QEMU |
 
