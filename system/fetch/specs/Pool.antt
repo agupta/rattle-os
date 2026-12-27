@@ -6,7 +6,9 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.fetch.types use Fetch, Transport, Plain, Tls
+from Rattle.fetch.types use Fetch, Transport, Plain, Tls, Event, Out
+from Rattle.stack.types use Data
+from Rattle.fetch.specs.Machine use RECEIVING
 from Rattle.wire.types use ResponseParser, HttpResponse
 from Rattle.wire.specs.Response use complete
 from Rattle.wire.specs.Coding use connection_close
@@ -55,3 +57,42 @@ retryable f = not f.post && (eqb f.verb 0 || eqb f.verb 1 || eqb f.verb 3)
 -- been tried again already.
 abbrev pub may_retry : Fetch → Bool → Bool → Bool → Bool
 may_retry f reused seen retried = reused && not seen && retryable f && not retried
+
+-- Whether a byte of a response has arrived on the fetch's connection (`seen`, for `may_retry`),
+-- after event `ev` reached the fetch `f`: it had, or `ev` brings bytes on the connection the fetch
+-- has written its request on (phase RECEIVING).
+abbrev pub saw : Bool → Fetch → Event → Bool
+saw seen f (Out (Data j b)) = seen || (eqb f.phase RECEIVING && eqb j f.slot && ltb 0 (length b))
+saw seen f ev = seen
+
+-- ---- Wave 68: TLS sessions (`spool.rt`)
+
+-- How old (in the YYYYMMDDHHMMSS time the fetches are given) a session may be when a fetch takes
+-- it up: 10000 is one hour on the clock (less across a day's end, never more).
+abbrev pub MAX_AGE : ℕ
+MAX_AGE = 10000
+
+-- A session made at `born` may be taken up at `now`: not before it was made, and at most MAX_AGE
+-- after. (Its server's chain is also checked again at `now`, certificates' notAfter included:
+-- `trust`'s `recheck`, in `adopt`.)
+abbrev pub young : ℕ → ℕ → Bool
+young born now = leb born now && leb (now - born) MAX_AGE
+
+-- An idle session serves a fetch only for a `modern` `https:` fetch, the same host (byte for byte:
+-- no connection coalescing) and the same port.
+abbrev pub serves_tls : Fetch → List ℕ → ℕ → Bool
+serves_tls f host port =
+    f.modern && elim f.transport [ | Plain ↦ false | Tls ↦ true ] && same host f.host && eqb port f.port
+
+-- A TLS session may go back to the pool after response `r` only if, besides `reusable`'s rules
+-- for the response (certain framing, read whole, nothing after it, no `Connection: close`, uses
+-- and idle count below their bounds), the session is still open (`est`: its client is in phase
+-- Established, so it has neither received close_notify nor sent it) and no application data
+-- arrived after the response: the session's data so far (`len` bytes) is the `pre` bytes before
+-- this fetch and the `got` bytes the fetch's parser read (E is empty in `SecureDoneP`).
+abbrev pub reusable_tls : Fetch → ResponseParser → HttpResponse → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Bool
+reusable_tls f m r uses n est len pre got =
+    f.modern && elim f.transport [ | Plain ↦ false | Tls ↦ true ]
+      && complete m && not m.surplus && not (connection_close r.headers)
+      && ltb uses MAX_USES && ltb n MAX_IDLE
+      && est && leb pre len && eqb (len - pre) got && ltb got 18446744073709551615

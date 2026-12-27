@@ -1,0 +1,456 @@
+//! Wave 68: persistent `https:` connections. A `SecurePool` runs `Secure` fetches one after
+//! another and keeps their TLS sessions, with their TCP connections, open between them
+//! (`specs/Pool.antt`, `specs/Secure.antt`).
+//!
+//! The pool holds the fetch's state (`Core`) with the invariant `specs.Bound`, as `Secure` does,
+//! and steps it as `Secure::step` does (`step_core`), with the core in pool mode (`keep`): a TLS
+//! connection's `Connect` is not given to the stack but left for the pool (`asked`), and the
+//! `Shutdown` that ends the live session's connection after a response is withheld (`held`).
+//! - A withheld `Connect` is answered with an idle session if one `fits` (a `modern` `https:`
+//!   fetch, the same host byte for byte, the same address and port, fewer than `MAX_USES`
+//!   requests, made at most `MAX_AGE` ago: `specs.serves_tls`, `specs.young`): the session is
+//!   taken up by `adopt` (`secure.rt`), which checks again that it authenticated a server for
+//!   exactly the fetch's host and accepts its chain again under the fetch's anchors at the
+//!   fetch's time (certificates' notAfter included). Otherwise the `Connect` goes to the stack.
+//! - A withheld `Shutdown` after a response: the session is kept (`parked`, then idle at the next
+//!   `begin`) only if `specs.reusable_tls` holds (certain framing, read whole, nothing after the
+//!   response on the TCP connection or in the session, no `Connection: close`, the session still
+//!   Established: no close_notify received or sent); otherwise close_notify and `Shutdown`
+//!   (`close_held`). A session that received close_notify is never kept.
+//! An idle (or parked) session that gets any byte, or any news of its connection's state, is shut
+//! and forgotten; one idle for `IDLE_TICKS` ticks is shut too.
+//!
+//! A fetch that failed on a reused session before any byte of a response (`got` 0) is tried once
+//! more on a fresh connection, from the copy given to `begin`, if `specs.may_retry` holds.
+//!
+//! What is proved: `step`'s `done` is `specs.DoneOk` of the core, which for a response to an
+//! `https:` URL is the padlock theorem `SecureDoneP` (the session authenticated the URL's host,
+//! byte for byte, under this fetch's anchors at this fetch's time, and r is parsed from exactly
+//! the application data that arrived after the request was written).
+
+use crate::pool::{may_retry, IDLE_TICKS, MAX_IDLE, MAX_USES};
+use crate::secure::{adopt, close_held, step_core};
+use crate::{Core, Event, Fetch, Secure, Status, Transport};
+use stack::{Input, Output, Stack};
+use std::mem;
+use trust::Connection;
+use wire::{HttpResponse, ResponseParser};
+
+ghost { from Rattle.tls.specs.Wire use est_phase };
+
+/// How old a session may be when a fetch takes it up, in YYYYMMDDHHMMSS (`specs.MAX_AGE`: one
+/// hour on the clock).
+pub const MAX_AGE: u64 = 10000;
+
+/// An idle TLS session and its TCP connection: to `host` (the URL's host) at `addr`, `port`, in
+/// stack slot `slot`, having carried `uses` requests, idle for `ticks` ticks, made (handshake) at
+/// the time `born`.
+#[derive(Drop)]
+pub struct IdleTls {
+    conn: Connection,
+    host: Vec<u8>,
+    addr: [u8; 4],
+    port: u16,
+    slot: usize,
+    uses: u32,
+    ticks: u32,
+    born: u64,
+}
+
+/// The pool and the fetch it runs. `addr`, `port`, `born`, `uses`: the current session's TCP
+/// address and port, the time it was made, the requests it has carried. Counters: connections
+/// opened, sessions reused, fetches tried again, sessions kept.
+#[derive(Drop)]
+pub struct SecurePool {
+    core: Core,
+    ghost bound: { specs.Bound core },
+    idle: Vec<IdleTls>,
+    again: Option<Secure>,
+    reused: bool,
+    retried: bool,
+    fresh_only: bool,
+    uses: u32,
+    born: u64,
+    addr: [u8; 4],
+    port: u16,
+    parked: bool,
+    park_slot: usize,
+    opened: u32,
+    reuses: u32,
+    retries: u32,
+    parks: u32,
+}
+
+/// Whether a session may go back to the pool after response `r` (`specs.reusable_tls`).
+pub fn reusable_tls(f: &Fetch, m: &ResponseParser, r: &HttpResponse, uses: u32, n: usize, est: bool, len: usize, pre: usize, got: usize) -> bool
+    ensures { result ≡ specs.reusable_tls f.now m.now r.now uses n est len pre got }
+{
+    let tls = match f.transport {
+        Transport::Plain => false,
+        Transport::Tls => true,
+    };
+    f.modern && tls && m.is_complete() && !m.has_surplus() && !wire::connection_close(r.headers.as_slice())
+        && uses < MAX_USES && n < MAX_IDLE
+        && est && pre <= len && len - pre == got && got < 18446744073709551615
+}
+
+/// Whether an idle session to `host` and `port` may serve fetch `f` (`specs.serves_tls`).
+pub fn serves_tls(f: &Fetch, host: &[u8], port: u16) -> bool
+    ensures { result ≡ specs.serves_tls f.now host.now port }
+{
+    let tls = match f.transport {
+        Transport::Plain => false,
+        Transport::Tls => true,
+    };
+    f.modern && tls && stack::route::same(host, f.host.as_slice()) && port == f.port
+}
+
+/// Whether a session made at `born` may be taken up at `now` (`specs.young`).
+pub fn young(born: u64, now: u64) -> bool
+    ensures { result ≡ specs.young born now }
+{
+    born <= now && now - born <= MAX_AGE
+}
+
+/// The core of a `Secure` fetch, in pool mode.
+fn pooled(s: Secure) -> Core
+    ensures bound { specs.Bound result }
+{
+    let mut core = s.core;
+    core.keep = true;
+    core
+}
+
+impl SecurePool {
+    /// A pool with no session, to run `s` (and `again`, its copy, for the one retry). `s` should be
+    /// `modern`: only `modern` fetches use idle sessions.
+    pub fn new(s: Secure, again: Option<Secure>) -> SecurePool {
+        let core = pooled(s);
+        SecurePool {
+            core,
+            idle: Vec::new(),
+            again,
+            reused: false,
+            retried: false,
+            fresh_only: false,
+            uses: 0,
+            born: 0,
+            addr: [0, 0, 0, 0],
+            port: 0,
+            parked: false,
+            park_slot: 0,
+            opened: 0,
+            reuses: 0,
+            retries: 0,
+            parks: 0,
+        }
+    }
+
+    /// The next fetch, once the last one is over: the last fetch's session becomes idle if it was
+    /// kept; the idle sessions stay.
+    pub fn begin(&mut self, s: Secure, again: Option<Secure>) {
+        let core = pooled(s);
+        let old = mem::replace(&mut self.core, core);
+        if self.parked {
+            self.parked = false;
+            let mut old = old;
+            let taken = mem::replace(&mut old.session, None);
+            match taken {
+                Some(conn) => {
+                    let host = wire::bytes::copy(old.fetch.host.as_slice());
+                    self.idle.push(IdleTls {
+                        conn,
+                        host,
+                        addr: self.addr,
+                        port: self.port,
+                        slot: self.park_slot,
+                        uses: self.uses,
+                        ticks: 0,
+                        born: self.born,
+                    });
+                }
+                None => {}
+            }
+        }
+        self.again = again;
+        self.reused = false;
+        self.retried = false;
+        self.fresh_only = false;
+        self.uses = 0;
+    }
+
+    /// Whether the fetch is over.
+    pub fn is_over(&self) -> bool {
+        self.core.fetch.phase == crate::OVER
+    }
+
+    /// The URL being fetched.
+    pub fn url(&self) -> &[u8] {
+        self.core.fetch.url.as_slice()
+    }
+
+    /// How many idle sessions the pool holds.
+    pub fn idle_count(&self) -> usize {
+        self.idle.len()
+    }
+
+    /// Connections opened, sessions reused, fetches tried again, sessions kept, so far.
+    pub fn counts(&self) -> (u32, u32, u32, u32) {
+        (self.opened, self.reuses, self.retries, self.parks)
+    }
+
+    /// Whether the fetch runs on a session it took up from the pool.
+    pub fn is_reused(&self) -> bool {
+        self.reused
+    }
+
+    /// The idle session in slot `j`, if any.
+    fn idle_at(&self, j: usize) -> Option<usize> {
+        let mut i = 0;
+        while i < self.idle.len() {
+            if self.idle[i].slot == j {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// An idle session that may serve the fetch, if any.
+    fn idle_for(&self) -> Option<usize> {
+        let mut i = 0;
+        while i < self.idle.len() {
+            if self.fits(&self.idle[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Whether idle session `e` may serve the fetch's withheld `Connect`: same host, address and
+    /// port, below `MAX_USES`, young enough.
+    fn fits(&self, e: &IdleTls) -> bool {
+        e.uses < MAX_USES && serves_tls(&self.core.fetch, e.host.as_slice(), e.port)
+            && e.port == self.core.to_port && e.addr == self.core.to_addr && young(e.born, self.core.now)
+    }
+
+    /// Closes a session that is not used again (close_notify) and shuts its connection.
+    fn shut(conn: Connection, slot: usize, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+        let mut conn = conn;
+        let b = conn.close();
+        if b.len() > 0 {
+            SecurePool::give(stack, Input::Write(slot, b), frames, told);
+        }
+        SecurePool::give(stack, Input::Shutdown(slot), frames, told);
+    }
+
+    /// Shuts the idle session at index `i` and forgets it.
+    fn drop_idle(&mut self, i: usize, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+        ensures counts { (self.new.parks ≡ self.old.parks) × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried) }
+    {
+        if i < self.idle.len() {
+            let gone = self.idle.remove(i);
+            let IdleTls { conn, host: _, addr: _, port: _, slot, uses: _, ticks: _, born: _ } = gone;
+            SecurePool::shut(conn, slot, stack, frames, told);
+        }
+    }
+
+    /// A tick for the idle sessions: each grows older, and those idle for `IDLE_TICKS` are shut.
+    fn age(&mut self, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+        ensures counts { (self.new.parks ≡ self.old.parks) × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried) }
+    {
+        let old = mem::replace(&mut self.idle, Vec::new());
+        for c in old {
+            let IdleTls { conn, host, addr, port, slot, uses, ticks, born } = c;
+            if ticks >= IDLE_TICKS - 1 {
+                SecurePool::shut(conn, slot, stack, frames, told);
+            } else {
+                self.idle.push(IdleTls { conn, host, addr, port, slot, uses, ticks: ticks + 1, born });
+            }
+        }
+    }
+
+    /// Steps the stack on one input, appending its frames and what it tells.
+    fn give(stack: &mut Stack, i: Input, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+        let mut outs = stack.step(i, frames);
+        told.append(&mut outs);
+    }
+
+    /// One event, as for `Secure::step` (the caller gives every output in `told` back as an
+    /// `Event::Out`, in order). Events about an idle or kept session are the pool's; the others go
+    /// to the fetch.
+    pub fn step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        // THE PADLOCK THEOREM for a pooled fetch (`specs.DoneOk`): a response returned for an
+        // `https:` URL satisfies `SecureDoneP`, whether its session is new or taken up from the
+        // pool.
+        ensures done { specs.DoneOk self.new.core result }
+        // A fetch is tried again at most once (until `begin`); see `settle` for when.
+        ensures once { self.old.retried ≡ true → (self.new.retried ≡ true) × (self.new.retries ≡ self.old.retries) }
+    {
+        let mine = match &ev {
+            Event::Out(Output::Data(j, _)) => Some(*j),
+            Event::Out(Output::Status(j, _)) => Some(*j),
+            _ => None,
+        };
+        match mine {
+            Some(j) => {
+                match self.idle_at(j) {
+                    Some(i) => {
+                        self.drop_idle(i, stack, frames, told);
+                        return Status::Pending;
+                    }
+                    None => {}
+                }
+                if self.parked && j == self.park_slot {
+                    self.parked = false;
+                    close_held(&mut self.core, j, &Status::Pending, stack, frames, told);
+                    return Status::Pending;
+                }
+            }
+            None => {}
+        }
+        match &ev {
+            Event::Tick => self.age(stack, frames, told),
+            _ => {}
+        }
+        let st = step_core(&mut self.core, stack, ev, frames, told);
+        self.settle(st, stack, frames, told)
+    }
+
+    /// After the fetch's step: a withheld `Shutdown` (keep or close the session), the one retry,
+    /// a withheld `Connect`.
+    fn settle(&mut self, st: Status, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        requires done { specs.DoneOk self.old.core st }
+        ensures done { specs.DoneOk self.new.core result }
+        // Reuse only if `reusable_tls` held: a session is kept (`parks`) only after a response r for
+        // which it held, of the session then (still Established: no close_notify; no data after r).
+        ensures kept {
+            self.new.parks ≢ self.old.parks
+            → (r : _) × (st ≡ types.Done r) × (result ≡ types.Done r) × (c : _) × (self.old.core.session ≡ Some c)
+              × (specs.reusable_tls self.old.core.fetch self.old.core.mirror r self.old.uses (length self.old.idle)
+                    (est_phase c.client.phase) (length c.received) self.old.core.pre self.old.core.got ≡ true)
+        }
+        // Retry only if `may_retry` held, of the failed fetch, whether its session was reused, and
+        // whether any byte of a response had arrived (`got`) ...
+        ensures retry {
+            self.new.retries ≢ self.old.retries
+            → (self.old.retried ≡ false) × (self.new.retried ≡ true)
+              × (specs.may_retry self.old.core.fetch self.old.reused (ltb 0 self.old.core.got) self.old.retried ≡ true)
+        }
+        // ... at most once.
+        ensures once { self.old.retried ≡ true → (self.new.retried ≡ true) × (self.new.retries ≡ self.old.retries) }
+    {
+        if self.core.held {
+            self.core.held = false;
+            let slot = self.core.slot;
+            let keep = match &st {
+                Status::Done(r) => self.keeps(r),
+                _ => false,
+            };
+            if keep {
+                self.parked = true;
+                self.park_slot = slot;
+                self.parks = self.parks.wrapping_add(1);
+            } else {
+                close_held(&mut self.core, slot, &st, stack, frames, told);
+            }
+            return st;
+        }
+        let retry = match &st {
+            Status::Failed(_) => may_retry(&self.core.fetch, self.reused, self.core.got > 0, self.retried),
+            _ => false,
+        };
+        if retry {
+            match mem::replace(&mut self.again, None) {
+                Some(s) => {
+                    self.core = pooled(s);
+                    self.retried = true;
+                    self.fresh_only = true;
+                    self.reused = false;
+                    self.retries = self.retries.wrapping_add(1);
+                    let st3 = step_core(&mut self.core, stack, Event::Start, frames, told);
+                    return self.answer(st3, stack, frames, told);
+                }
+                None => {}
+            }
+        }
+        self.answer(st, stack, frames, told)
+    }
+
+    /// Whether the session may be kept after response `r` (`specs.reusable_tls`).
+    fn keeps(&self, r: &HttpResponse) -> bool
+        ensures {
+            result ≡ true → (c : _) × (self.now.core.session ≡ Some c)
+              × (specs.reusable_tls self.now.core.fetch self.now.core.mirror r.now self.now.uses (length self.now.idle)
+                    (est_phase c.client.phase) (length c.received) self.now.core.pre self.now.core.got ≡ true)
+        }
+    {
+        match &self.core.session {
+            Some(conn) => reusable_tls(&self.core.fetch, &self.core.mirror, r, self.uses, self.idle.len(), conn.is_connected(),
+                conn.received_len(), self.core.pre, self.core.got),
+            None => false,
+        }
+    }
+
+    /// The fetch's withheld `Connect`, if any: an idle session that fits, else a new connection.
+    fn answer(&mut self, st: Status, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        requires done { specs.DoneOk self.old.core st }
+        ensures done { specs.DoneOk self.new.core result }
+        ensures counts { (self.new.parks ≡ self.old.parks) × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried) }
+    {
+        if !self.core.asked {
+            return st;
+        }
+        self.core.asked = false;
+        let found = if self.fresh_only { None } else { self.idle_for() };
+        match found {
+            Some(i) => {
+                if i < self.idle.len() {
+                    let e = self.idle.remove(i);
+                    let IdleTls { conn, host: _, addr, port, slot, uses, ticks: _, born } = e;
+                    let r = adopt(&mut self.core, conn, slot, stack, frames, told);
+                    if !r.2 {
+                        match r.1 {
+                            Some(conn) => SecurePool::shut(conn, slot, stack, frames, told),
+                            None => {}
+                        }
+                        self.connect(stack, frames, told);
+                        return st;
+                    }
+                    match r.1 {
+                        None => {
+                            self.reused = true;
+                            self.reuses = self.reuses.wrapping_add(1);
+                            self.uses = if uses < MAX_USES { uses + 1 } else { MAX_USES };
+                            self.born = born;
+                            self.addr = addr;
+                            self.port = port;
+                        }
+                        Some(conn) => SecurePool::shut(conn, slot, stack, frames, told),
+                    }
+                    return r.0;
+                }
+                st
+            }
+            None => {
+                self.connect(stack, frames, told);
+                st
+            }
+        }
+    }
+
+    /// The fetch's withheld `Connect`, to the stack: a new connection.
+    fn connect(&mut self, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+        ensures core { self.new.core ≡ self.old.core }
+        ensures counts { (self.new.parks ≡ self.old.parks) × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried) }
+    {
+        self.opened = self.opened.wrapping_add(1);
+        self.uses = 1;
+        self.reused = false;
+        self.born = self.core.now;
+        self.addr = self.core.to_addr;
+        self.port = self.core.to_port;
+        SecurePool::give(stack, Input::Connect(self.core.to_addr, self.core.to_port), frames, told);
+    }
+}

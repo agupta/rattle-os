@@ -49,6 +49,11 @@ impl Secure {
                 mirror: ResponseParser::new(),
                 sent: 0,
                 up: false,
+                keep: false,
+                asked: false,
+                to_addr: [0, 0, 0, 0],
+                to_port: 0,
+                held: false,
             },
         }
     }
@@ -77,6 +82,11 @@ impl Secure {
                 mirror: ResponseParser::new(),
                 sent: 0,
                 up: false,
+                keep: false,
+                asked: false,
+                to_addr: [0, 0, 0, 0],
+                to_port: 0,
+                held: false,
             },
         }
     }
@@ -227,7 +237,7 @@ impl Secure {
     }
 }
 
-fn step_core(c: &mut Core, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+pub(crate) fn step_core(c: &mut Core, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
     requires bound { specs.Bound c.old }
     ensures bound { specs.Bound c.new }
     ensures done { specs.DoneOk c.new result }
@@ -308,8 +318,26 @@ fn op(c: &mut Core, ev: Event, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, tol
     let before = c.fetch.phase;
     let d = c.fetch.decide(ev);
     let tls = is_tls(&c.fetch);
+    let ins = if c.keep && tls {
+        let done = match &d.1 {
+            Status::Done(_) => true,
+            _ => false,
+        };
+        let h = withhold(d.0, done && c.live, c.slot);
+        if h.1 {
+            c.asked = true;
+            c.to_addr = h.2;
+            c.to_port = h.3;
+        }
+        if h.4 {
+            c.held = true;
+        }
+        h.0
+    } else {
+        d.0
+    };
     let taken = mem::replace(&mut c.session, None);
-    let w = wrap(taken, c.live, c.slot, tls, d.0);
+    let w = wrap(taken, c.live, c.slot, tls, ins);
     c.session = w.0;
     run(stack, w.1, frames, told);
     if c.live {
@@ -321,6 +349,112 @@ fn op(c: &mut Core, ev: Event, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, tol
     }
     c.live = c.live && c.fetch.holds(c.slot);
     d.1
+}
+
+/// (wave 68, a `SecurePool`'s fetch on a TLS connection) The machine's inputs without its
+/// `Connect`, which the pool answers (with an idle session or a new connection), and, if the
+/// fetch just ended with a response on its live session (`done`), without the `Shutdown` of the
+/// session's slot `slot`, which the pool decides. Returns the inputs, whether a `Connect` was taken
+/// out and its address and port, and whether the `Shutdown` was.
+fn withhold(ins: Vec<Input>, done: bool, slot: usize) -> (Vec<Input>, bool, [u8; 4], u16, bool) {
+    let mut out = Vec::new();
+    let mut asked = false;
+    let mut addr: [u8; 4] = [0, 0, 0, 0];
+    let mut port: u16 = 0;
+    let mut held = false;
+    for i in ins {
+        match i {
+            Input::Connect(a, p) => {
+                asked = true;
+                addr = a;
+                port = p;
+            }
+            Input::Shutdown(k) => {
+                if done && k == slot {
+                    held = true;
+                } else {
+                    out.push(Input::Shutdown(k));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    (out, asked, addr, port, held)
+}
+
+/// (wave 68) A `SecurePool`'s answer to the fetch's withheld `Connect` (`asked`): the idle session
+/// `conn`, on the TCP connection in stack slot `slot`, taken up by the fetch. First the session is
+/// checked: it has authenticated a server, for exactly the fetch's host, and its server's chain is
+/// accepted again under the fetch's anchors at the fetch's time (`trust`'s `recheck`, certificates'
+/// notAfter included); if not, nothing happens (the third result false: the core is untouched) and
+/// the session is given back. Then the fetch is told that the slot opened; if it then waits on that
+/// slot for a TLS connection, the session becomes its live session (its application data so far
+/// being the prefix P: `pre`), and the fetch is told the connection is established, on which it
+/// writes its request through the session. Otherwise the session is given back (the pool shuts it;
+/// the fetch then sees its connection close). `Bound` holds throughout (`adopt-op`).
+pub(crate) fn adopt(c: &mut Core, conn: Connection, slot: usize, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> (Status, Option<Connection>, bool)
+    requires bound { specs.Bound c.old }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new result.0 }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+    ensures untouched { result.2 ≡ false → c.new ≡ c.old }
+{
+    let mut conn = conn;
+    if !conn.authenticated() {
+        return (Status::Pending, Some(conn), false);
+    }
+    if !conn.recheck(c.anchors.as_slice(), c.now) {
+        return (Status::Pending, Some(conn), false);
+    }
+    if !stack::route::same(conn.name(), c.fetch.host.as_slice()) {
+        return (Status::Pending, Some(conn), false);
+    }
+    let st = step_core(c, stack, Event::Out(Output::Opened(slot)), frames, told);
+    if c.live || !is_tls(&c.fetch) || c.fetch.phase != crate::OPENING || !c.fetch.holds(slot) || c.fetch.slot != slot {
+        return (st, Some(conn), true);
+    }
+    if !stack::route::same(conn.name(), c.fetch.host.as_slice()) {
+        return (st, Some(conn), true);
+    }
+    let n = conn.received_len();
+    c.slot = slot;
+    c.live = true;
+    c.pre = n;
+    c.got = 0;
+    c.mirror = ResponseParser::with_mode(c.fetch.parser.is_strict(), c.fetch.parser.is_head_only());
+    c.up = false;
+    let _old = mem::replace(&mut c.session, Some(conn));
+    let st2 = op(c, Event::Out(Output::Status(slot, State::Established)), stack, frames, told);
+    (st2, None, true)
+}
+
+/// (wave 68) A `SecurePool`'s fetch is over and its session is not kept: close_notify, and the
+/// connection in slot `slot` shut. The session stays in the core (closed), so what `step` proved
+/// of the response still holds (`close-done`).
+pub(crate) fn close_held(c: &mut Core, slot: usize, st: &Status, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+    requires bound { specs.Bound c.old }
+    requires done { specs.DoneOk c.old st.now }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new st.now }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let mut w = Vec::new();
+    if !c.live {
+        let taken = mem::replace(&mut c.session, None);
+        match taken {
+            Some(conn) => {
+                let mut conn = conn;
+                let b = conn.close();
+                c.session = Some(conn);
+                if b.len() > 0 {
+                    w.push(Input::Write(slot, b));
+                }
+            }
+            None => {}
+        }
+    }
+    w.push(Input::Shutdown(slot));
+    run(stack, w, frames, told);
 }
 
 /// The bytes event `ev` delivers on slot `k` (`specs.data_for`).
