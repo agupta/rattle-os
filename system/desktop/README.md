@@ -423,3 +423,22 @@ a due meta refresh with `script_go`, as a script's `location` would. Hit tests a
 ring come from render (`node_at_s`, `paint_page_f`) through nav's `node_under`/`gclick`/`gpaint`.
 Not established: no pixel check of the icon or of a refresh in the desktop (gweb's step 5d checks
 both in gweb).
+
+## Subresources of real pages in a graphical window (wave 72, hn)
+
+Two fixes in the network thread (`src/worker.rt`), found loading https://news.ycombinator.com/ in
+an F5 window, where the page came but its script and pictures failed and the page stayed
+unstyled until a later layout:
+
+- `start_image` starts a subresource fetch (sheet, script, picture) only when the session and the
+  pool have `ENTROPY` random values between them; otherwise it asks the main thread for more
+  (`want`) and the fetch starts when they arrive. Before, each fetch took the pool's values and
+  nothing asked for more, so every other fetch started with none and failed at once, without a
+  single packet.
+- Ticks that queued up in a row while the thread was busy (laying out a large page takes the
+  guest many seconds) are handled as one (`serve`), so a fetch under way does not see its DNS
+  retries and its deadline pass all at once.
+
+Only tested: the saved page served by a local test server (all five subresources requested, the
+page styled), then one load of the real page in a 658 px window beside a terminal and a files
+window (page, script, sheet and pictures fetched over TLS; padlock shown). Nothing new is proved.

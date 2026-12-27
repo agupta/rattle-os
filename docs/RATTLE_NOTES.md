@@ -2828,3 +2828,14 @@ From `image` on the display:
 - **Several mutations in one build hide each other at different stages**: a broken lemma fails
   `contracts` and stops the build before the code's theorems are checked; run lemma mutations
   apart from code mutations.
+- **A spec `abbrev` must stand below every name it uses** (wave 72): `t_fixed` written next to
+  `distribute` failed with "`zeros` is not in scope: the file declares it further down"; move the
+  new definition below its dependencies rather than reordering old ones.
+- **New spec names used only in an invariant need their own import line entry** in
+  `proofs/Invariants.antt` (`dsumw1`, `tfx_step`): the error names the module that has them.
+- **Generating CSS from attributes is a cheap way to honour HTML's presentational hints**: one
+  sheet of `:where(TAG[NAME="VALUE"])…{…}` rules placed second (author level, specificity 0)
+  reuses css's parser, matcher and cascade, and the only new proof is the text it writes.
+- **Check a hand-written prototype against Chrome before proving anything**: a `<style>` block
+  injected into a saved copy of the page showed which hints mattered (bgcolor, width, center,
+  quirks text-align) in minutes; the spec then followed the prototype.

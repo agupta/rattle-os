@@ -183,6 +183,66 @@ Mutation check (built with `tools/rbuild build //render:render`, then reverted a
 `clen` (code only) maps css kind 14 (sum) to boxes' `min()` (`l.kind - 13`): fails in
 `items-clen` (`≡ specs.clen`).
 
+## Wave 72 (hn): presentational hints
+
+HTML attributes that browsers turn into CSS (HTML §15 "Rendering": `bgcolor`, `width`, `align`,
+`cellpadding`, `<center>`, …) now style the page. `hints_text(&dom)` (`src/hints.rt`, spec
+`specs/Hints.antt`) writes one CSS rule per distinct hinted attribute value, of the form
+`:where(TAG[NAME="VALUE"])SUFFIX{DECLARATIONS}` (the suffix reaches a table's or row's cells, or
+an element's children), and `page_sheets` places that sheet right after the UA sheet and before
+the page's sheets. css's cascade puts every sheet after the first at author level, and `:where()`
+has specificity 0, so a hint is what §15.3 says it is: an author-level declaration of
+specificity 0 that every page rule beats. Duplicate rules are written once.
+
+Mapped (the header of `specs/Hints.antt` has the full list): `bgcolor` with HTML's legacy colour
+parsing (`hlegacy`: named colours, `#rgb`, and the "chucknorris" algorithm for anything else;
+`transparent` and blank values give nothing); `width`/`height` (non-zero px or %); `align` on
+tables (float or auto margins), images, `hr`, cells, divs, rows and headings; `valign` on cells
+and from rows and row groups; `nowrap`; `cellspacing` (border-spacing) and `cellpadding` (padding
+of the table's own cells); `border` on tables, their cells and images; `hspace`/`vspace`;
+`font color/face/size`; `hr color/noshade`; `br clear`; list `type`; `pre wrap`; body text/link
+colours and margins. Always: the children of `center` get auto side margins (Chrome's
+`-webkit-center`). In quirks mode (dom's flag) tables do not inherit font and text-align
+(`table{…:initial}`, §15.3.9). A value is copied into a rule only if it holds no byte that could
+end the string or the rule (`hok`), so a page cannot inject CSS through an attribute.
+
+Not mapped: `background` images, `dir`, `hr size`, table `frame`/`rules`, `col span`.
+Hacker News against Chrome after this wave (saved copy, 658, 720 and 1024 px): the same layout
+up to fonts (DejaVu Sans is wider than Chrome's sans, so a few titles wrap their domain at 658 and
+720 px), but the vote arrows are missing (CSS `background-image`, REALWEB defect 3), the 1024 px
+(desktop) layout runs "Hacker News" into "new" (`.hnname`'s `margin-right`: boxes has no
+horizontal margins on inline elements) and its rows are 2 px taller (line heights of the font).
+Written but not yet visible: the hints for image `border` and list `type` (`a`, `i`, `square`, …)
+are in the sheet, but boxes draws no border around an image and only disc and decimal markers
+(`corpus/34-hints-font.html` against Chrome shows both).
+
+API: `hints_text(dom) -> Vec<u8>` (the sheet text), `hints(tag, attrs)` (one element's rules),
+`ahints` (one attribute's), `hlegacy(value) -> Option<u32>` (a legacy colour). css gained
+`named_colour` (its named-colour table, public).
+
+Proved: every function of `src/hints.rt` ≡ its spec in `specs/Hints.antt` (loops by invariants in
+`proofs/Invariants.antt`), and `page_sheets`' `ensures`.
+
+Restated meaning: `page_sheets`' `result ≡ specs.page_sheets dom.nodes dom.shape dom.quirks ext
+imps w` now reads `ua_s3 ∷ mk_sheet w (hints_text ds s q) ∷ asm w imps (page_texts ds s ext)`:
+one more sheet, the hints, in second place (wave 65: `ua_s3 ∷ asm …`), and the dom's quirks flag
+is an argument.
+
+Tested (`src/tests.rt`): `wave72_legacy_colours` (named, short hex, odd lengths, the
+"chucknorris" family, overlong values), `wave72_hint_rules` (exact rule texts; zero widths and
+unsafe values give nothing), `wave72_hints_lay_out` (a 50% table in `center` laid out centred
+with its `bgcolor` and a cell's). Compared with headless Chrome (network blocked) on a saved copy
+of news.ycombinator.com at 720 and 1024 px and on `tests/realweb/hn-table-attrs.html`: the orange
+header bar, the #f6f6ef 85% table centred, left-aligned stories and right-aligned ranks match.
+Corpus pages `corpus/33-hints-table.html` (bgcolor incl. legacy values, % and px widths,
+`center`, cellpadding/cellspacing, align/valign, nowrap, border, an aligned table) and
+`corpus/34-hints-font.html` (font, hr, img align/hspace/vspace, br clear, list type, body
+margins and link colour) match Chrome at 720 px up to fonts, but for the two items above.
+
+Mutation check (`tools/rbuild run //render:render.dev -- --only hints`, then reverted and
+touched): `hclear` (code only) maps `clear="right"` to `left`: fails in `hints-hclear` (≡
+`specs.hclear`).
+
 ## Proved (code ≡ spec, and theorems about the spec)
 
 Every function in `src/` is total (`#![total]`) and proved free of overflow and out-of-bounds
