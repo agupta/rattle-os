@@ -130,18 +130,42 @@ Plenty. No CSS grid, `<canvas>`, audio or video. Web fonts decode but pages don'
 yet. No real hardware. The browser has only ever talked to local test servers. The JavaScript
 engine is an interpreter, and it is not fast.
 
-## Building it
+## Running it
 
-You need the Rattle toolchain (a research preview from Anthropic), Bazel, QEMU and a C compiler
-for the nucleus.
+You need Linux on x86-64 with QEMU, `make`, `gcc`, Python 3 and `curl`. No Rattle toolchain:
 
 ```sh
-make test                  # boot the OS in QEMU and run every end-to-end test
-make run SCREEN=gtk        # boot to the desktop in a window
+make prebuilt              # download the latest verified system image into build/
+make desktop               # build the nucleus, boot to the desktop in a window
 ```
 
-The Rattle build goes through `tools/rbuild`, which as checked in sends the build to a separate
-machine; point it at wherever your toolchain lives.
+**F1** opens a terminal, **F3** an editor, **F4** the file list, **F5** the graphical browser
+(press `g` there to type an address), **Alt-Tab** switches windows. Anything you save lives in
+`build/desktop-disk.img` and is there on the next boot. `make desktop SCREEN=vnc=:1` serves the
+screen over VNC instead of opening a window.
+
+## Building it
+
+Building the system is checking it: the build fails if any proof does.
+
+1. Get the Rattle toolchain, a research preview from Anthropic, at the commit in
+   [`tools/rattle-version`](tools/rattle-version), and build its compiler as
+   [its README](https://github.com/anthropics/rattle/tree/main/rattle#readme) says. That
+   bootstrap is the slow part: its authors give four to six hours and 32 GiB of memory.
+2. Install [Bazelisk](https://bazel.build/install/bazelisk) as `bazel`.
+3. Point this tree at the toolchain and build:
+
+```sh
+export RATTLE_HOME=~/rattle          # the checkout from step 1
+make build/desktop.elf               # compile and check everything the desktop is made of
+make desktop                         # boot it
+make test                            # boot the OS in QEMU and run every end-to-end test
+```
+
+Every Bazel command goes through [`tools/rbuild`](tools/rbuild), which adds the toolchain's
+location; `tools/rbuild build //html/...` builds and checks one crate, `tools/rbuild test //html:all`
+runs its unit tests. It can also send the build to another machine over ssh (`RBUILD_HOST`), which
+is how this tree is developed. [`CONTRIBUTING.md`](CONTRIBUTING.md) has the working loop.
 
 ## How it was built
 
@@ -162,9 +186,11 @@ The proof checker is what makes this workable: an agent cannot talk its way past
 | `system/<crate>/` | one crate each: `src/` code, `specs/`, `lemmas/`, `proofs/`, a README |
 | `tests/` | the QEMU rigs and local test servers |
 | `docs/ARCHITECTURE.md` | how the pieces fit |
+| `CONTRIBUTING.md` | how to change something and get it merged |
 | `docs/STAGE5.md` | the plan, as it was written and followed |
 
 ## Licence
 
-Not chosen yet. Bundled data keeps its own terms: the DejaVu fonts (`system/font/data/LICENSE`)
-and the Brotli static dictionary (`system/brotli/LICENSE-dictionary`).
+Copyright 2026 Anish Gupta. The code is under the [Apache License 2.0](LICENSE). Bundled data
+keeps its own terms: the DejaVu fonts (`system/font/data/LICENSE`) and the Brotli static
+dictionary (`system/brotli/LICENSE-dictionary`).

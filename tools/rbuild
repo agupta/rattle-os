@@ -1,17 +1,76 @@
 #!/bin/sh
-# Builds system/ on the host that has the Rattle toolchain.
+# Runs Bazel in system/ with the Rattle toolchain.
 #   tools/rbuild build //hello            any bazel command, run in system/
-#   tools/rbuild fetch //hello:hello OUT  copy a built file back to OUT
-# Each worktree gets its own remote folder, so parallel builds don't collide.
+#   tools/rbuild fetch //hello:hello OUT  copy a built file to OUT
+#
+# Where the toolchain is (environment, or the same NAME=value lines in
+# ${XDG_CONFIG_HOME:-~/.config}/rattle-os/rbuild.conf, which the environment overrides):
+#   RATTLE_HOME    a checkout of https://github.com/anthropics/rattle with its compiler built
+#                  (rattle/README.md there). The commit this tree is built with is in
+#                  tools/rattle-version.
+#   RBUILD_HOST    build on this machine over ssh instead: system/ is copied to
+#                  RBUILD_DIR/NAME-OF-THIS-CHECKOUT there (RBUILD_DIR defaults to code/rattle-os-wt),
+#                  so several checkouts build side by side. RATTLE_HOME is then a path on that
+#                  machine (default: code/rattle in its home directory).
+#   RBUILD_FLAGS   more flags for bazel build, test and run (say --jobs=6 --disk_cache=DIR).
+#   RBUILD_WRAP    a command to run bazel under on the build machine (say a memory limit).
 set -eu
-host=agni-dev
-root=$(git rev-parse --show-toplevel)
-remote=code/rattle-os-wt/$(basename "$root")
-rsync -a --delete --exclude 'bazel-*' "$root/system/" "$host:$remote/system/" --rsync-path="mkdir -p $remote && rsync"
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/rattle-os/rbuild.conf
+env_home=${RATTLE_HOME-} env_host=${RBUILD_HOST-} env_dir=${RBUILD_DIR-} env_flags=${RBUILD_FLAGS-} env_wrap=${RBUILD_WRAP-}
+RATTLE_HOME='' RBUILD_HOST='' RBUILD_DIR='' RBUILD_FLAGS='' RBUILD_WRAP=''
+if [ -f "$conf" ]; then . "$conf"; fi
+RATTLE_HOME=${env_home:-$RATTLE_HOME}
+RBUILD_HOST=${env_host:-$RBUILD_HOST}
+RBUILD_DIR=${env_dir:-$RBUILD_DIR}
+RBUILD_FLAGS=${env_flags:-$RBUILD_FLAGS}
+RBUILD_WRAP=${env_wrap:-$RBUILD_WRAP}
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+[ $# -ge 1 ] || { sed -n '2,4p' "$0" >&2; exit 2; }
+path_of() { echo "$1" | sed 's|^//||; s|:|/|'; }
+
+# bazel COMMAND [the flags this script adds] ARGS, each argument quoted for a shell.
+command_line() {
+    cmd=$1
+    shift
+    line="bazel $cmd"
+    case $cmd in
+        build|test|run|coverage|query|cquery|aquery|mod) line="$line --override_module=rattle=$module" ;;
+    esac
+    case $cmd in
+        build|test|run|coverage) line="$line $RBUILD_FLAGS" ;;
+    esac
+    for a in "$@"; do line="$line '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
+    echo "$line"
+}
+
+if [ -z "$RBUILD_HOST" ]; then
+    if [ -z "$RATTLE_HOME" ] || [ ! -f "$RATTLE_HOME/rattle/MODULE.bazel" ]; then
+        cat >&2 <<EOF
+rbuild: no Rattle toolchain. Set RATTLE_HOME to a checkout of https://github.com/anthropics/rattle
+(commit $(cat "$root/tools/rattle-version")) with its compiler built, or
+RBUILD_HOST to a machine that has one: see the header of tools/rbuild and "Building it" in README.md.
+EOF
+        exit 2
+    fi
+    if [ "$1" = fetch ]; then
+        cp -f "$root/system/bazel-bin/$(path_of "$2")" "$3"
+        chmod u+w "$3"
+        exit
+    fi
+    module=$(cd "$RATTLE_HOME/rattle" && pwd)
+    cd "$root/system"
+    eval "exec $RBUILD_WRAP $(command_line "$@")"
+fi
+
+remote=${RBUILD_DIR:-code/rattle-os-wt}/$(basename "$root")
+rsync -a --delete --exclude 'bazel-*' "$root/system/" "$RBUILD_HOST:$remote/system/" --rsync-path="mkdir -p $remote && rsync"
 if [ "$1" = fetch ]; then
-    path=$(echo "$2" | sed 's|^//||; s|:|/|')
-    scp -q "$host:$remote/system/bazel-bin/$path" "$3"
+    scp -q "$RBUILD_HOST:$remote/system/bazel-bin/$(path_of "$2")" "$3"
     exit
 fi
-args=$(printf "'%s' " "$@")
-exec ssh -o ServerAliveInterval=30 "$host" "export PATH=\$HOME/.cargo/bin:\$HOME/.local/bin:\$PATH; cd $remote/system && systemd-run --user --scope -q -p MemoryMax=16G bazel $args"
+case ${RATTLE_HOME:-code/rattle} in
+    /*) module=$RATTLE_HOME/rattle ;;
+    *) module=\$HOME/${RATTLE_HOME:-code/rattle}/rattle ;;
+esac
+exec ssh -o ServerAliveInterval=30 "$RBUILD_HOST" "export PATH=\$HOME/.cargo/bin:\$HOME/.local/bin:\$PATH; cd $remote/system && $RBUILD_WRAP $(command_line "$@")"
