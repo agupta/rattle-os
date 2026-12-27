@@ -12,8 +12,8 @@ about 310 runs on master with the wave-67 nucleus (the IntelliMouse knock in `de
 `mouse_byte`): `preempt.elf` never finished after the other three had. Wave 74 could not
 reproduce it: 900 runs of the same boot (300 on a quiet host, 300 with three busy loops beside
 it, 300 with four busy loops and no QEMU monitor or gdb stub, which is exactly `tests/run.sh`'s
-command), with a capture of the CPUs' registers, LAPICs, PICs and the nucleus' task table
-ready for a run still going after 45 s. None hung. So the paths named as suspects were reviewed
+command), with a capture of the CPUs' registers, LAPICs and PICs (QEMU's monitor) ready
+for a run still going after 45 s. None hung. So the paths named as suspects were reviewed
 by reading:
 
 - **A byte left in the i8042 output buffer before the PIC is set up.** This one is real, but it
@@ -60,5 +60,7 @@ CPUs, and no unbounded wait under the lock (`shootdown`'s wait for `seen`, the I
 `putc`) can happen after `threads.elf`'s exit message, which is printed after its shootdown. The
 remaining explanations are a fault outside the nucleus (QEMU's multi-threaded TCG under a busy
 host) or a path not yet found. If it shows again, `tests/run.sh` with
-`QARGS="-gdb unix:SOCKET,server,nowait"` lets a stuck boot be read with gdb (`info threads`,
-the `tasks` and `cpus` tables, `big`, `ticks`).
+`QARGS="-gdb unix:SOCKET,server,nowait"` lets a stuck boot be read with gdb: `info threads`,
+and with `kernel.c` compiled again with `-g` (the same code; give gdb that ELF) the `tasks`
+and `cpus` tables, `big` and `ticks`. That is how the `wheel` test's rare timeout was found to be
+a packet QEMU dropped, not a nucleus fault (`tests/qmp.py`).
