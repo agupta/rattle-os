@@ -4,7 +4,8 @@
 
 For each seed it runs `DEMO_BINARY OUT_DIR/seed-N.ppm N` (a random page laid out and painted by
 boxes) and compares the file with the model's picture of the same page. It prints the seeds that
-differ, with the first differing pixel, and exits 1 if any does.
+differ, with the first differing pixel (keeping their files; the others are removed), and exits
+1 if any does.
 """
 
 import os
@@ -33,6 +34,8 @@ def main():
             i = next((k for k in range(min(len(got), len(want))) if got[k] != want[k]), None)
             where = '' if i is None or i < hdr else ' first at pixel (%d, %d)' % (((i - hdr) // 3) % 800, ((i - hdr) // 3) // 800)
             print('seed %d differs%s' % (seed, where))
+        else:
+            os.remove(path)
     print('%d pages, %d frags, %d differ' % (count, frags, bad))
     sys.exit(1 if bad else 0)
 

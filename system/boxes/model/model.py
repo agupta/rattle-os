@@ -124,6 +124,18 @@ class Ext:
         self.z_index = 0
         self.colspan = 0
         self.bspace = 0
+        self.flex_dir = 0
+        self.flex_wrap = 0
+        self.justify = 0
+        self.align_items = 0
+        self.align_self = 0
+        self.align_content = 0
+        self.grow = 0
+        self.shrink = 100
+        self.basis = Len(0, 0)
+        self.order = 0
+        self.row_gap = Len(0, 0)
+        self.col_gap = Len(0, 0)
 
 
 def key_of(bold, e):
@@ -1535,6 +1547,58 @@ def random_table(g, items, depth):
     items.append(('close',))
 
 
+def random_fitem(g, items):
+    c = random_style(g, 1)
+    if g.pick(2) == 0:
+        c.width = auto()
+    ce = random_ext(g, 1)
+    ce.grow = g.pick(3) * 100
+    ce.shrink = g.pick(3) * 50
+    b = g.pick(4)
+    ce.basis = px(g.pick(150)) if b == 1 else pct(g.pick(60)) if b == 2 else Len(3, 0) if b == 3 else auto()
+    ce.order = g.pick(3) - 1
+    ce.align_self = g.pick(6)
+    if g.pick(8) == 0:
+        ce.position = 2
+    items.append(('openx', c, ce))
+    items.append(('text', words(g)))
+    if g.pick(4) == 0:
+        random_image(g, items)
+    items.append(('close',))
+
+
+def random_flex(g, items, depth):
+    s = random_style(g, 1)
+    s.display = 13 if g.pick(4) == 0 else 12
+    if g.pick(2) == 0:
+        s.width = auto()
+    if g.pick(3) == 0:
+        s.height = px(g.pick(120) + 20)
+    e = random_ext(g, 1)
+    e.flex_dir = g.pick(4)
+    e.flex_wrap = g.pick(3)
+    e.justify = g.pick(6)
+    e.align_items = g.pick(5)
+    e.align_content = g.pick(7)
+    if g.pick(2) == 0:
+        e.col_gap = px(g.pick(20))
+    if g.pick(3) == 0:
+        e.row_gap = px(g.pick(20))
+    items.append(('openx', s, e))
+    n = g.pick(5) + 1
+    for _ in range(n):
+        w = g.pick(6)
+        if w == 0:
+            items.append(('text', words(g)))
+        elif w == 1 and depth < 2:
+            random_flex(g, items, depth + 1)
+        elif w == 2:
+            random_image(g, items)
+        else:
+            random_fitem(g, items)
+    items.append(('close',))
+
+
 def random_off(g):
     k = g.pick(4)
     if k == 1:
@@ -1564,7 +1628,7 @@ def random_pos(g, items, depth):
     items.append(('close',))
 
 
-def random_contents(g, items, depth, w56=False):
+def random_contents(g, items, depth, w56=False, w65=False):
     if depth < 3 and g.pick(3) == 0:
         random_float(g, items, depth)
     if depth < 3 and g.pick(4) == 0:
@@ -1573,7 +1637,7 @@ def random_contents(g, items, depth, w56=False):
         if g.pick(4) == 0:
             e.clear = 1 + g.pick(3)
         items.append(('openx', s, e))
-        random_contents(g, items, depth + 1, w56)
+        random_contents(g, items, depth + 1, w56, w65)
         items.append(('close',))
     if g.pick(5) == 0:
         s = random_style(g, 1)
@@ -1618,7 +1682,7 @@ def random_contents(g, items, depth, w56=False):
         d = 4 if g.pick(3) == 0 else 1
         s = random_style(g, d)
         items.append(('openx', s, random_ext(g, d)))
-        random_contents(g, items, depth + 1, w56)
+        random_contents(g, items, depth + 1, w56, w65)
         items.append(('close',))
         items.append(('text', words(g)))
     if w56:
@@ -1630,10 +1694,14 @@ def random_contents(g, items, depth, w56=False):
         if depth < 2 and g.pick(4) == 0:
             random_pos(g, items, depth)
             items.append(('text', words(g)))
+    if w65 and depth < 2 and g.pick(2) == 0:
+        random_flex(g, items, depth)
+        items.append(('text', words(g)))
 
 
 def random_page(seed):
     w56 = seed >= 1000000
+    w65 = seed >= 2000000
     g = Gen(seed)
     items = []
     body = Style(1)
@@ -1652,7 +1720,7 @@ def random_page(seed):
         d = 4 if g.pick(4) == 0 else 1
         s = random_style(g, d)
         items.append(('openx', s, random_ext(g, d)))
-        random_contents(g, items, 0, w56)
+        random_contents(g, items, 0, w56, w65)
         items.append(('close',))
         k += 1
     items.append(('close',))
@@ -1771,9 +1839,9 @@ def kind_of(s, e):
         return 2
     if e.position == 3:
         return 3
-    if s.display == 5:
+    if s.display in (5, 12):
         return 4
-    if s.display == 6:
+    if s.display in (6, 13):
         return 5
     if s.display == 11:
         return 6
@@ -2019,6 +2087,8 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
         return flow_only(items, lo, hi, w, root, ovs, ove, ov)
     if mode == 1:
         return table(items, lo, hi, w, vh, root, fuel)
+    if mode == 2:
+        return flex(items, lo, hi, w, vh, ovs, ove, fuel - 1)
     end = min(hi, len(items))
     st = init(w, ts_of(root, Ext()))
     subs, abss, rels, anc = [], [], [], []
@@ -2114,7 +2184,7 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
                 step(st, j, ('close',), [])
                 subs.append(Rec(lay=lay, id=ident, src=i, block=True, dx=0, dy=0))
             elif k in (2, 3):
-                blk = s.display in (1, 4, 5)
+                blk = s.display in (1, 4, 5, 12)
                 a = NOANC
                 for p in anc:
                     if p[1]:
@@ -2426,6 +2496,8 @@ def table(items, lo, hi, cw, vh, root, fuel):
     if o is None:
         return empty()
     ts, te = o
+    if isflex(ts):
+        return flex_el(items, lo, end, cw, vh, ts, te, ts, fuel - 1)
     tend = close_of(items, lo, end)
     rows, cells, caps = [], [], []
     t_scan(items, lo, tend, ts, te, rows, cells, caps)
@@ -2578,3 +2650,627 @@ def table(items, lo, hi, cw, vh, root, fuel):
     out.frags.append(tf)
     out.height = add32(y0, bh)
     return out
+
+
+# ---------------------------------------------------------------- Wave 65: flexbox (src/flex.rt)
+F40 = 2**40
+
+
+def fa(a, b):
+    return min(a + b, F40)
+
+
+def fclamp(mn, mx, v):
+    return max(mn, min(v, mx))
+
+
+def isflex(s):
+    return s.display in (12, 13)
+
+
+def fx_scan(items, lo, tend, ts):
+    tend = min(tend, len(items))
+    its = []
+    nxt, plo, pon, pvis = lo, 0, False, False
+
+    def end(k):
+        nonlocal pon, pvis
+        if pon and pvis:
+            its.append(Rec(lo=plo, hi=k, el=False, abs=False, s=ts, e=Ext()))
+        pon, pvis = False, False
+
+    for k in range(lo + 1 if lo < tend else tend, tend):
+        if not (k >= nxt and len(its) < 4096):
+            continue
+        it = items[k]
+        o = opened(it)
+        if o is not None:
+            s, e = o
+            c = close_of(items, k, tend)
+            end(k)
+            a = c + 1 if c < tend else tend
+            if s.display != 3:
+                its.append(Rec(lo=k, hi=a, el=True, abs=e.position in (2, 3), s=s, e=e))
+            nxt = a
+        elif it[0] == 'text':
+            if not pon:
+                plo = k
+            pon = True
+            pvis = pvis or not ws_text(it[1])
+        elif it[0] != 'close':
+            end(k)
+            its.append(Rec(lo=k, hi=k + 1, el=False, abs=False, s=ts, e=Ext()))
+    end(tend)
+    return its
+
+
+def f_al(ce, it):
+    return it.e.align_self - 1 if it.el and it.e.align_self != 0 else ce.align_items
+
+
+def fi_mg(it, l, iw):
+    return px_of(l, sat(iw)) if it.el else 0
+
+
+def fi_au(it, l):
+    return it.el and is_auto(l)
+
+
+def fi_hp(it):
+    return hpad(it.s) if it.el else 0
+
+
+def fi_vp(it):
+    return vpad(it.s) if it.el else 0
+
+
+def fi_ov(it):
+    return it.el and not it.abs and not isflex(it.s)
+
+
+def fi_mode(it):
+    return 2 if it.el and not it.abs and isflex(it.s) else 0
+
+
+def fi_root(s, w, h):
+    return scopy(s, display=12 if isflex(s) else 1, width=Len(1, s32(w)), height=h, border_box=False,
+                 min_width=auto(), max_width=auto(), min_height=auto(), max_height=auto(),
+                 margin_top=Len(1, 0), margin_bottom=Len(1, 0), margin_left=Len(1, 0), margin_right=Len(1, 0))
+
+
+def fi_maxc(items, tx, w, it):
+    if it.el and isflex(it.s) and it.e.flex_dir < 2:
+        m, n = 0, 0
+        for x in fx_scan(items, it.lo, close_of(items, it.lo, it.hi), it.s):
+            if x.abs:
+                continue
+            o = fa(fa(fi_maxc0(items, ts_of(it.s, it.e), w, x), fi_hp(x)),
+                   fa(fi_mg(x, x.s.margin_left, w), fi_mg(x, x.s.margin_right, w)))
+            m = fa(fa(m, 0 if n == 0 else px_of(it.e.col_gap, sat(w))), o)
+            n += 1
+        return m
+    return fi_maxc0(items, tx, w, it)
+
+
+def fi_maxc0(items, tx, w, it):
+    if it.lo < it.hi <= len(items):
+        if it.el:
+            return fit_w(ts_of(it.s, it.e), sat(w), items[it.lo + 1:it.hi])
+        return fit_w(tx, sat(w), items[it.lo:it.hi])
+    return 0
+
+
+def fi_outw(items, tx, w, it):
+    return fa(fa(fi_maxc(items, tx, w, it), fi_hp(it)), fa(fi_mg(it, it.s.margin_left, w), fi_mg(it, it.s.margin_right, w)))
+
+
+def fx_maxw(items, tx, w, row, g, its):
+    m, n = 0, 0
+    for it in its:
+        if it.abs:
+            continue
+        if row:
+            m = fa(fa(m, 0 if n == 0 else g), fi_outw(items, tx, w, it))
+        else:
+            m = max(m, fi_outw(items, tx, w, it))
+        n += 1
+    return m
+
+
+def f_iw(items, s, ex, cw, its):
+    if s.display == 13 and is_auto(s.width):
+        avail = sub(cw, mlv(s, cw) + mrv(s, cw) + hpad(s))
+        return wclamp(s, cw, min(avail, sat(fx_maxw(items, ts_of(s, ex), cw, ex.flex_dir < 2, px_of(ex.col_gap, cw), its))))
+    return used_w(s, cw)
+
+
+def fl_ctx(items, lo, cw, s, ex, its):
+    iw = sat(f_iw(items, s, ex, cw, its))
+    oh = hspec(s, False, 0)
+    row = ex.flex_dir < 2
+    ih = sat(oh if oh is not None else 0)
+    return Rec(s=s, e=ex, tx=ts_of(s, ex), row=row, rev=ex.flex_dir in (1, 3), wrap=ex.flex_wrap != 0,
+               wrev=ex.flex_wrap == 2, iw=iw,
+               g=px_of(ex.col_gap, sat(iw)) if row else px_of(ex.row_gap, ih),
+               cg=px_of(ex.row_gap, ih) if row else px_of(ex.col_gap, sat(iw)),
+               ihd=oh is not None, ih=ih, cx0=add32(s.border_left, s.padding_left),
+               cy0=add32(s.border_top, s.padding_top), lo=lo)
+
+
+def m1_of(l, el, lo):
+    m1 = 0
+    for f in l.frags:
+        if f.kind != 1 and not (el and f.kind == 0 and f.src == lo):
+            m1 = max(m1, f.x + f.w)
+    return m1
+
+
+def fi_minc(items, vh, c, it, fuel):
+    if it.el:
+        l = drive(items, it.lo, it.hi, 0, vh, c.s, cell_root(it.s), root_ext(it.e), True, False, 0, fuel)
+        return sub(m1_of(l, True, it.lo), it.s.border_left + it.s.padding_left)
+    l = drive(items, it.lo, it.hi, 0, vh, c.s, c.s, c.e, False, False, 0, fuel)
+    return m1_of(l, False, it.lo)
+
+
+def fstr(c, it):
+    if f_al(c.e, it) != 0:
+        return False
+    if not it.el:
+        return True
+    s = it.s
+    if c.row:
+        return s.height.kind != 1 and not is_auto(s.margin_top) and not is_auto(s.margin_bottom)
+    return is_auto(s.width) and not is_auto(s.margin_left) and not is_auto(s.margin_right)
+
+
+def fx_of(c, it, k, base, mn, mx, cr):
+    s, iw = it.s, c.iw
+    if c.row:
+        ms_l, me_l = (s.margin_right, s.margin_left) if c.rev else (s.margin_left, s.margin_right)
+        cs_l, ce_l = (s.margin_bottom, s.margin_top) if c.wrev else (s.margin_top, s.margin_bottom)
+    else:
+        ms_l, me_l = (s.margin_bottom, s.margin_top) if c.rev else (s.margin_top, s.margin_bottom)
+        cs_l, ce_l = (s.margin_right, s.margin_left) if c.wrev else (s.margin_left, s.margin_right)
+    return Rec(it=it, k=k, base=base, hyp=fclamp(mn, mx, base), mn=mn, mx=mx,
+               fg=min(it.e.grow, 1048576) if it.el else 0, fs=min(it.e.shrink, 1048576) if it.el else 100,
+               ms=fi_mg(it, ms_l, iw), me=fi_mg(it, me_l, iw), pp=fi_hp(it) if c.row else fi_vp(it),
+               mas=fi_au(it, ms_l), mae=fi_au(it, me_l), cs=fi_mg(it, cs_l, iw), ce=fi_mg(it, ce_l, iw),
+               cp=fi_vp(it) if c.row else fi_hp(it), cas=fi_au(it, cs_l), cae=fi_au(it, ce_l), cross=cr,
+               st=fstr(c, it), al=f_al(c.e, it))
+
+
+def fm_row(items, vh, c, it, k, fuel):
+    mx0 = fi_maxc(items, c.tx, c.iw, it)
+    if it.el and it.e.basis.kind in (1, 2):
+        b = content_of(it.s, hpad(it.s), px_of(it.e.basis, sat(c.iw)))
+    elif it.el and it.e.basis.kind == 0:
+        w = wspec(it.s, sat(c.iw))
+        b = w if w is not None else mx0
+    else:
+        b = mx0
+    b = cut40(b)
+    mx = cut40(content_of(it.s, hpad(it.s), px_of(it.s.max_width, sat(c.iw)))) if it.el and not is_auto(it.s.max_width) else F40
+    if it.el and not is_auto(it.s.min_width):
+        mn = cut40(content_of(it.s, hpad(it.s), px_of(it.s.min_width, sat(c.iw))))
+    elif not it.el or it.e.overflow == 0:
+        w = wspec(it.s, sat(c.iw)) if it.el else None
+        mn = min(min(cut40(fi_minc(items, vh, c, it, fuel)), w if w is not None else F40), mx)
+    else:
+        mn = 0
+    return fx_of(c, it, k, b, mn, mx, 0)
+
+
+def fm_col(items, vh, c, it, k, fuel):
+    col_st = not c.wrap and fstr(c, it)
+    if it.el:
+        if col_st:
+            w = sat(c.iw)
+            cr = wclamp(it.s, w, sub(w, mlv(it.s, w) + mrv(it.s, w) + hpad(it.s)))
+        elif it.lo < it.hi <= len(items):
+            cr = fl_u(sat(c.iw), ts_of(it.s, it.e), items[it.lo + 1:it.hi])
+        else:
+            cr = 0
+    elif col_st:
+        cr = c.iw
+    else:
+        cr = min(c.iw, fi_maxc(items, c.tx, c.iw, it))
+    cr = cut40(cr)
+    if it.el:
+        l = drive(items, it.lo, it.hi, s32(cr + hpad(it.s)), vh, c.s, fi_root(it.s, cr, auto()), root_ext(it.e),
+                  fi_ov(it), False, fi_mode(it), fuel)
+        ch = sub(l.height, vpad(it.s))
+    else:
+        ch = drive(items, it.lo, it.hi, s32(cr), vh, c.s, c.s, c.e, False, False, 0, fuel).height
+    ch = cut40(ch)
+    if it.el and it.e.basis.kind == 1:
+        b = content_of(it.s, vpad(it.s), it.e.basis.v)
+    elif it.el and it.e.basis.kind == 2 and c.ihd:
+        b = content_of(it.s, vpad(it.s), px_of(it.e.basis, sat(c.ih)))
+    elif it.el and it.e.basis.kind == 0 and it.s.height.kind == 1:
+        b = content_of(it.s, vpad(it.s), it.s.height.v)
+    else:
+        b = ch
+    mx = cut40(content_of(it.s, vpad(it.s), it.s.max_height.v)) if it.el and it.s.max_height.kind == 1 else F40
+    if it.el and it.s.min_height.kind == 1:
+        mn = cut40(content_of(it.s, vpad(it.s), it.s.min_height.v))
+    elif not it.el or it.e.overflow == 0:
+        h = content_of(it.s, vpad(it.s), it.s.height.v) if it.el and it.s.height.kind == 1 else F40
+        mn = min(min(ch, h), mx)
+    else:
+        mn = 0
+    return fx_of(c, it, k, cut40(b), mn, mx, cr)
+
+
+def fo(t, x):
+    return fa(fa(fa(t, x.ms), x.me), x.pp)
+
+
+def fx_sort(xs):
+    s = []
+    for x in xs:
+        out, done = [], False
+        for y in s:
+            if not done and x.it.e.order < y.it.e.order:
+                out += [x, y]
+                done = True
+            else:
+                out.append(y)
+        if not done:
+            out.append(x)
+        s = out
+    return s
+
+
+def fx_lines(xs, im, g, wrap):
+    lines, a, used = [], 0, 0
+    for j, x in enumerate(xs):
+        o = fo(x.hyp, x)
+        if a < j and wrap and im < fa(fa(used, g), o):
+            lines.append((a, j))
+            a, used = j, o
+        else:
+            used = o if j == a else fa(fa(used, g), o)
+    if a < len(xs):
+        lines.append((a, len(xs)))
+    return lines
+
+
+def gaps(g, a, b):
+    return muldiv(g, max(b - a - 1, 0), 1)
+
+
+def r_line(xs, im, g, t, z, a, b):
+    gr = fa(sum_hyp(xs, a, b), gaps(g, a, b)) < im
+    for j in range(a, min(b, len(xs))):
+        x = xs[j]
+        fz = (x.fg == 0 or x.hyp < x.base) if gr else (x.fs == 0 or x.base < x.hyp)
+        t[j] = x.hyp if fz else x.base
+        z[j] = fz
+
+    def used():
+        s = gaps(g, a, b)
+        for j in range(a, min(b, len(xs))):
+            s = fa(s, fo(t[j] if z[j] else xs[j].base, xs[j]))
+        return s
+
+    def fac(x):
+        return x.fg if gr else min(x.fs, 1048576) * cut40(x.base)
+
+    u0 = used()
+    free0 = sub(im, u0) if gr else sub(u0, im)
+    for _ in range(max(b - a, 0) + 1):
+        js = [j for j in range(a, min(b, len(xs))) if not z[j]]
+        u = used()
+        sraw = sum((xs[j].fg if gr else xs[j].fs) for j in js)
+        free = sub(im, u) if gr else sub(u, im)
+        if sraw < 100:
+            free = min(free, muldiv(free0, sraw, 100))
+        sumf = min(sum(fac(xs[j]) for j in js), 2**64 - 1)
+        last = js[-1] if js else b
+
+        def share(x):
+            return 0 if sumf == 0 else muldiv(free, fac(x), sumf)
+        oth = sum(share(xs[j]) for j in js if j != last)
+
+        def uu(j):
+            x = xs[j]
+            sh = (0 if sumf == 0 else sub(free, oth)) if j == last else share(x)
+            return fa(x.base, sh) if gr else sub(x.base, sh)
+        cc = {j: fclamp(xs[j].mn, xs[j].mx, uu(j)) for j in js}
+        pv = sum(sub(cc[j], uu(j)) for j in js)
+        nv = sum(sub(uu(j), cc[j]) for j in js)
+        for j in js:
+            t[j] = cc[j]
+            z[j] = pv == nv or (nv < pv and uu(j) < cc[j]) or (pv < nv and cc[j] < uu(j))
+
+
+def sum_hyp(xs, a, b):
+    s = 0
+    for j in range(a, min(b, len(xs))):
+        s = fa(s, fo(xs[j].hyp, xs[j]))
+    return s
+
+
+def fx_resolve(xs, lines, im, g):
+    t = [0] * len(xs)
+    z = [False] * len(xs)
+    for a, b in lines:
+        r_line(xs, im, g, t, z, a, b)
+    return [fclamp(x.mn, x.mx, t[j]) for j, x in enumerate(xs)]
+
+
+def j_off(jc, free, n):
+    if jc == 1:
+        return free
+    if jc == 2:
+        return free // 2
+    if jc == 4 and n > 0:
+        return free // n // 2
+    if jc == 5:
+        return free // (n + 1)
+    return 0
+
+
+def j_btw(jc, free, n):
+    if jc == 3:
+        return free // (n - 1) if n > 1 else 0
+    if jc == 4 and n > 0:
+        return free // n
+    if jc == 5:
+        return free // (n + 1)
+    return 0
+
+
+def fx_mpos(xs, t, lines, im, g, jc, rev):
+    p = [0] * len(xs)
+    for a, b in lines:
+        rng = range(a, min(b, len(xs)))
+        used = gaps(g, a, b)
+        for j in rng:
+            used = fa(used, fo(t[j], xs[j]))
+        mm = max(im, used)
+        free = sub(im, used)
+        na = sum((1 if xs[j].mas else 0) + (1 if xs[j].mae else 0) for j in rng)
+        n = max(b - a, 0)
+        au = na > 0 and free > 0
+        sh = free // na if au else 0
+        cur = 0 if au else j_off(jc, free, n)
+        btw = 0 if au else j_btw(jc, free, n)
+        for j in rng:
+            x = xs[j]
+            st0 = fa(fa(cur, sh if x.mas else 0), x.ms)
+            p[j] = st0
+            cur = fa(fa(fa(fa(fa(st0, fa(t[j], x.pp)), x.me), sh if x.mae else 0), g), btw)
+        if rev:
+            for j in rng:
+                p[j] = sub(mm, fa(p[j], fa(t[j], xs[j].pp)))
+    return p
+
+
+def fx_hcc(items, vh, c, xs, t, fuel):
+    out = []
+    for j, x in enumerate(xs):
+        it = x.it
+        if not c.row:
+            out.append(x.cross)
+        elif it.el:
+            hs = hspec(it.s, False, 0)
+            if hs is not None:
+                v = hs
+            else:
+                l = drive(items, it.lo, it.hi, s32(t[j] + hpad(it.s)), vh, c.s, fi_root(it.s, t[j], auto()),
+                          root_ext(it.e), fi_ov(it), False, fi_mode(it), fuel)
+                v = hclamp(it.s, False, 0, sub(l.height, vpad(it.s)))
+            out.append(cut40(v))
+        else:
+            out.append(cut40(drive(items, it.lo, it.hi, s32(t[j]), vh, c.s, c.s, c.e, False, False, 0, fuel).height))
+    return out
+
+
+def fco(v, x):
+    return fa(fa(fa(v, x.cp), x.cs), x.ce)
+
+
+def lsum(g, ls):
+    s = 0
+    for k, v in enumerate(ls):
+        s = fa(fa(s, 0 if k == 0 else g), v)
+    return s
+
+
+def fx_lcs(c, xs, hcc, lines):
+    out = []
+    for a, b in lines:
+        m = 0
+        for j in range(a, min(b, len(xs))):
+            m = max(m, fco(hcc[j], xs[j]))
+        if c.wrap:
+            out.append(m)
+        elif c.row:
+            out.append(c.ih if c.ihd else hclamp(c.s, False, 0, sat(m)))
+        else:
+            out.append(c.iw)
+    return out
+
+
+def ac_off(ac, free, n):
+    if ac == 2:
+        return free
+    if ac == 3:
+        return free // 2
+    if ac == 5 and n > 0:
+        return free // n // 2
+    if ac == 6:
+        return free // (n + 1)
+    return 0
+
+
+def ac_btw(ac, free, n):
+    if ac == 4:
+        return free // (n - 1) if n > 1 else 0
+    if ac == 5 and n > 0:
+        return free // n
+    if ac == 6:
+        return free // (n + 1)
+    return 0
+
+
+def fx_lpos(c, lcs, ic):
+    n = len(lcs)
+    free = sub(ic, lsum(c.cg, lcs))
+    stt = c.wrap and c.e.align_content == 0 and n > 0
+    add = free // n if stt else 0
+    rem = free % n if stt else 0
+    btw = ac_btw(c.e.align_content, free, n) if c.wrap else 0
+    cur = ac_off(c.e.align_content, free, n) if c.wrap else 0
+    ps, sz = [], []
+    for k, v in enumerate(lcs):
+        lv = fa(v, fa(add, rem if k + 1 == n else 0))
+        ps.append(cur)
+        sz.append(lv)
+        cur = fa(fa(fa(cur, lv), c.cg), btw)
+    return ps, sz
+
+
+def al_off(al, free):
+    return free if al == 2 else free // 2 if al == 3 else 0
+
+
+def cclamp(c, x, v):
+    if x.it.el:
+        return hclamp(x.it.s, False, 0, sat(v)) if c.row else wclamp(x.it.s, sat(c.iw), sat(v))
+    return v
+
+
+def fx_places(c, xs, t, mp, hcc, lines, lps, lsz, ic, n):
+    ps = [Rec(mp=0, mb=0, mc=0, cp=0, cc=0, cb=0) for _ in range(n)]
+    mm = max(ic, lsum(c.cg, lsz))
+    for li, (a, b) in enumerate(lines):
+        lp = lps[li] if li < len(lps) else 0
+        ls = lsz[li] if li < len(lsz) else 0
+        for j in range(a, min(b, len(xs))):
+            x = xs[j]
+            cc = cut40(cclamp(c, x, sub(sub(sub(ls, x.cs), x.ce), x.cp))) if x.st else hcc[j]
+            free = sub(ls, fco(cc, x))
+            if x.st:
+                off = 0
+            elif x.cas and x.cae:
+                off = free // 2
+            elif x.cas:
+                off = free
+            elif x.cae:
+                off = 0
+            else:
+                off = al_off(x.al, free)
+            p = fa(fa(lp, off), x.cs)
+            cb = fa(cc, x.cp)
+            if x.k < n:
+                ps[x.k] = Rec(mp=mp[j], mb=fa(t[j], x.pp), mc=t[j], cc=cc, cb=cb, cp=sub(mm, fa(p, cb)) if c.wrev else p)
+    return ps
+
+
+# Wave 65's flex theorems checked on every flex container the model lays out (props.py): None
+# (off) or a dict counting the cases checked and the violations.
+PROPS = None
+
+
+def flex_props(c, xs, lines, t, mp, lps, lsz, im):
+    P = PROPS
+    for j, x in enumerate(xs):
+        P['minmax'] += 1
+        if not (x.mn <= t[j] <= max(x.mn, x.mx)):
+            P['bad_minmax'] += 1
+    for j in range(len(xs) - 1):
+        P['order'] += 1
+        if xs[j].it.e.order > xs[j + 1].it.e.order:
+            P['bad_order'] += 1
+    for a, b in lines:
+        u = gaps(c.g, a, b)
+        for j in range(a, b):
+            u = fa(u, fo(t[j], xs[j]))
+        if u >= F40:
+            continue
+        for j in range(a, b - 1):
+            x, y = xs[j], xs[j + 1]
+            P['overlap'] += 1
+            if not c.rev:
+                ok = fa(fa(fa(mp[j], t[j]), x.pp), x.me) <= sub(mp[j + 1], y.ms)
+            else:
+                ok = fa(fa(fa(mp[j + 1], t[j + 1]), y.pp), y.ms) <= sub(mp[j], x.me)
+            if not ok:
+                P['bad_overlap'] += 1
+                if P.get('show', 0) > 0:
+                    P['show'] -= 1
+                    print('overlap', c.rev, c.e.justify, im, [(mp[k], t[k], xs[k].pp, xs[k].ms, xs[k].me, xs[k].mas, xs[k].mae) for k in range(a, b)])
+        sh = fa(sum_hyp(xs, a, b), gaps(c.g, a, b))
+        gr = sh < im
+        fac = [(xs[j].fg if gr else xs[j].fs) for j in range(a, b)]
+        if sh != im and sum(fac) >= 100 and all(
+                (xs[j].mn < t[j] < xs[j].mx) or (fac[j - a] == 0 and t[j] == xs[j].base == xs[j].hyp) for j in range(a, b)):
+            P['sum'] += 1
+            if u != im:
+                P['bad_sum'] += 1
+    for k in range(len(lps) - 1):
+        P['lines'] += 1
+        if fa(lps[k], lsz[k]) > lps[k + 1]:
+            P['bad_lines'] += 1
+
+
+def flex_el(items, lo, e, cw, vh, s, ex, ss, fuel):
+    its = fx_scan(items, lo, close_of(items, lo, e), ss)
+    c = fl_ctx(items, lo, cw, s, ex, its)
+    xs0 = []
+    for k, it in enumerate(its):
+        if not it.abs:
+            xs0.append(fm_row(items, vh, c, it, k, fuel) if c.row else fm_col(items, vh, c, it, k, fuel))
+    xs = fx_sort(xs0)
+    if c.row:
+        im = c.iw
+    elif c.ihd:
+        im = c.ih
+    else:
+        im = cut40(hclamp(c.s, False, 0, sat(fa(sum_hyp(xs, 0, len(xs)), gaps(c.g, 0, len(xs))))))
+    lines = fx_lines(xs, im, c.g, c.wrap)
+    t = fx_resolve(xs, lines, im, c.g)
+    mp = fx_mpos(xs, t, lines, im, c.g, c.e.justify, c.rev)
+    hcc = fx_hcc(items, vh, c, xs, t, fuel)
+    lcs = fx_lcs(c, xs, hcc, lines)
+    ic = (c.ih if c.ihd else hclamp(c.s, False, 0, sat(lsum(c.cg, lcs)))) if c.row else c.iw
+    lps, lsz = fx_lpos(c, lcs, ic)
+    if PROPS is not None:
+        flex_props(c, xs, lines, t, mp, lps, lsz, im)
+    ps = fx_places(c, xs, t, mp, hcc, lines, lps, lsz, ic, len(its))
+    l = empty()
+    l.boxes.append(blank_box())
+    bfc = s32(c.lo + 1)
+    for k, it in enumerate(its):
+        p = ps[k]
+        if it.abs:
+            sub_ = drive(items, it.lo, it.hi, s32(c.iw), vh, c.s, c.s, c.e, False, False, 0, fuel)
+            add_sub(l, sub_, c.cx0, c.cy0, 1, 0, bfc, False)
+        else:
+            rw = s32(p.mc if c.row else p.cc)
+            rh = s32(p.cc if c.row else p.mc)
+            w = s32(p.mb if c.row else p.cb)
+            sub_ = drive(items, it.lo, it.hi, w, vh, c.s, fi_root(it.s, rw, Len(1, s32(rh))), root_ext(it.e), fi_ov(it),
+                         False, fi_mode(it), fuel)
+            add_sub(l, sub_, add32(c.cx0, s32(p.mp if c.row else p.cp)), add32(c.cy0, s32(p.cp if c.row else p.mp)),
+                    1, 0, bfc, False)
+    bw = s32(fa(c.iw, hpad(c.s)))
+    bh = s32(fa(ic if c.row else im, vpad(c.s)))
+    tf = bframe(c.lo, 0, 0, 0, bw, bh, c.s, c.e, True, 0)
+    l.boxes[0] = bpaint(tf)
+    l.frags.append(tf)
+    l.height = add32(0, bh)
+    return l
+
+
+def flex(items, lo, hi, cw, vh, s, ex, fuel):
+    end = min(hi, len(items))
+    if lo >= end:
+        return empty()
+    o = opened(items[lo])
+    if o is None:
+        return empty()
+    return flex_el(items, lo, end, cw, vh, s, ex, o[0], fuel)

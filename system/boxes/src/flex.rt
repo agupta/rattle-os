@@ -1,0 +1,1523 @@
+//! Wave 65 (flex): flexbox layout (CSS Flexible Box Layout §9, single- and multi-line). A flex
+//! container (`Style.display` 12 flex, 13 inline-flex) reaches `flex_el` through `table` (the
+//! driver treats a flex container as it treats a table: a block placeholder, or an inline-block
+//! one for inline-flex) or through `drive` mode 2 (a flex item that is itself a flex container,
+//! laid out at the size its container gives it). Every function equals its spec function in
+//! `specs/Compose.antt` (section "Flexbox"); see the README for the algorithm and what is proved.
+
+use crate::compose::{add32, add_sub_t, add_ws, blank_paint, bframe, bpaint, cell_root, close_of, cut40, drive, empty, get64, is_close, len_px, auto_len, m1_of, muldiv, opened, root_ext, s32, sa, ws_item};
+use crate::flow::{fit_w, fl_u};
+use crate::font::Fonts;
+use crate::inline::ts_of;
+use crate::width::{content_of, hclamp, hpad, hspec, is_auto, mlv, mrv, px_of, sat, used_w, vpad, wclamp, wspec};
+use crate::{Ext, FC, FItem, FP, FScan, FX, Item, Layout, Len, Style, TS};
+
+ghost { from native.List use get_elem?, get_or, set, replicate };
+ghost { from std.List use foldl };
+
+const F40: u64 = 1099511627776;
+
+// ---- small arithmetic
+
+pub(crate) fn fa(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.fa a b }
+{
+    cut40(sa(a, b))
+}
+
+fn fmin(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.fmin a b }
+{
+    if a < b { a } else { b }
+}
+
+fn fmax(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.fmax a b }
+{
+    if a < b { b } else { a }
+}
+
+pub(crate) fn fclamp(mn: u64, mx: u64, v: u64) -> u64
+    ensures { result ≡ specs.fclamp mn mx v }
+{
+    fmax(mn, fmin(v, mx))
+}
+
+fn opt_or(o: Option<u64>, d: u64) -> u64
+    ensures { result ≡ specs.opt_or o d }
+{
+    match o {
+        Some(v) => v,
+        None => d,
+    }
+}
+
+fn opt_is(o: Option<u64>) -> bool
+    ensures { result ≡ specs.opt_is o }
+{
+    match o {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn finc(k: usize) -> usize
+    ensures { result ≡ specs.finc k }
+{
+    add_ws(k, 1)
+}
+
+fn ss(a: u64, b: u64) -> u64
+    ensures { result ≡ a - b }
+{
+    if a > b { a - b } else { 0 }
+}
+
+fn getb(v: &[bool], k: usize) -> bool
+    ensures { result ≡ get_or v.now k false }
+{
+    if k < v.len() { v[k] } else { false }
+}
+
+fn getfp(v: &[FP], k: usize) -> FP
+    ensures { result ≡ get_or v.now k specs.fp0 }
+{
+    if k < v.len() { v[k] } else { fp0() }
+}
+
+fn fp0() -> FP
+    ensures { result ≡ specs.fp0 }
+{
+    FP { mp: 0, mb: 0, mc: 0, cp: 0, cc: 0, cb: 0 }
+}
+
+fn set64(v: &mut Vec<u64>, k: usize, x: u64)
+    ensures { v.new ≡ set v.old k x }
+{
+    if k < v.len() {
+        v[k] = x;
+    }
+}
+
+fn setb(v: &mut Vec<bool>, k: usize, x: bool)
+    ensures { v.new ≡ set v.old k x }
+{
+    if k < v.len() {
+        v[k] = x;
+    }
+}
+
+fn setfp(v: &mut Vec<FP>, k: usize, x: FP)
+    ensures { v.new ≡ set v.old k x }
+{
+    if k < v.len() {
+        v[k] = x;
+    }
+}
+
+pub(crate) fn isflex(s: &Style) -> bool
+    ensures { result ≡ specs.isflex s.now }
+{
+    s.display == 12 || s.display == 13
+}
+
+// ---- the items
+
+fn ctext(it: &Item) -> bool
+    ensures { result ≡ specs.ctext it.now }
+{
+    match it {
+        Item::Text(_) => true,
+        _ => false,
+    }
+}
+
+fn fs_end(ts: Style, st: &mut FScan, k: usize)
+    ensures { st.new ≡ specs.fs_end ts st.old k }
+{
+    if st.pon && st.pvis {
+        st.its.push(FItem { lo: st.plo, hi: k, el: false, abs: false, s: ts, e: Ext::initial() });
+    }
+    st.pon = false;
+    st.pvis = false;
+}
+
+fn fs_open(tend: usize, ts: Style, st: &mut FScan, k: usize, s: Style, e: Ext, c: usize)
+    ensures { st.new ≡ specs.fs_open tend ts st.old k s e c }
+{
+    fs_end(ts, st, k);
+    let a = if c < tend { c + 1 } else { tend };
+    if s.display != 3 {
+        st.its.push(FItem { lo: k, hi: a, el: true, abs: e.position == 2 || e.position == 3, s, e });
+    }
+    st.next = a;
+}
+
+fn fs_other(ts: Style, st: &mut FScan, k: usize, it: &Item)
+    requires { k < specs.m64 }
+    ensures { st.new ≡ specs.fs_other ts st.old k it.now }
+{
+    if ctext(it) {
+        if !st.pon {
+            st.plo = k;
+        }
+        st.pon = true;
+        st.pvis = st.pvis || !ws_item(it);
+    } else if !is_close(it) {
+        fs_end(ts, st, k);
+        st.its.push(FItem { lo: k, hi: k + 1, el: false, abs: false, s: ts, e: Ext::initial() });
+    }
+}
+
+fn fs_step(items: &[Item], tend: usize, ts: Style, st: &mut FScan, k: usize)
+    requires { k < tend }
+    requires { tend ≤ length items.now }
+    ensures { st.new ≡ specs.fs_step items.now tend ts st.old k }
+{
+    if k >= st.next && st.its.len() < 4096 {
+        match opened(&items[k]) {
+            Some(p) => {
+                let c = close_of(items, k, tend);
+                fs_open(tend, ts, st, k, p.0, p.1, c);
+            }
+            None => fs_other(ts, st, k, &items[k]),
+        }
+    }
+}
+
+pub(crate) fn fx_scan(items: &[Item], lo: usize, tend0: usize, ts: Style) -> FScan
+    ensures { result ≡ specs.fx_scan items.now lo tend0 ts }
+{
+    let tend = if tend0 < items.len() { tend0 } else { items.len() };
+    let mut st = FScan { its: Vec::new(), next: lo, plo: 0, pon: false, pvis: false };
+    let mut k = if lo < tend { lo + 1 } else { tend };
+    while k < tend {
+        fs_step(items, tend, ts, &mut st, k);
+        k += 1;
+    }
+    fs_end(ts, &mut st, tend);
+    st
+}
+
+// ---- the container
+
+fn f_al(ce: &Ext, it: &FItem) -> u8
+    ensures { result ≡ specs.f_al ce.now it.now }
+{
+    if it.el && it.e.align_self != 0 { it.e.align_self - 1 } else { ce.align_items }
+}
+
+fn fi_mg(it: &FItem, l: Len, iw: u64) -> u64
+    ensures { result ≡ specs.fi_mg it.now l iw }
+{
+    if it.el { px_of(l, sat(iw)) } else { 0 }
+}
+
+fn fi_au(it: &FItem, l: Len) -> bool
+    ensures { result ≡ specs.fi_au it.now l }
+{
+    it.el && is_auto(l)
+}
+
+fn fi_hp(it: &FItem) -> u64
+    ensures { result ≡ specs.fi_hp it.now }
+{
+    if it.el { hpad(it.s) } else { 0 }
+}
+
+fn fi_vp(it: &FItem) -> u64
+    ensures { result ≡ specs.fi_vp it.now }
+{
+    if it.el { vpad(it.s) } else { 0 }
+}
+
+fn fi_ov(it: &FItem) -> bool
+    ensures { result ≡ specs.fi_ov it.now }
+{
+    it.el && !it.abs && !isflex(&it.s)
+}
+
+fn fi_mode(it: &FItem) -> u8
+    ensures { result ≡ specs.fi_mode it.now }
+{
+    if it.el && !it.abs && isflex(&it.s) { 2 } else { 0 }
+}
+
+fn fi_root(s: Style, w: u64, h: Len) -> Style
+    ensures { result ≡ specs.fi_root s w h }
+{
+    let mut t = s;
+    t.display = if isflex(&s) { 12 } else { 1 };
+    t.width = len_px(w);
+    t.height = h;
+    t.border_box = false;
+    t.min_width = auto_len();
+    t.max_width = auto_len();
+    t.min_height = auto_len();
+    t.max_height = auto_len();
+    t.margin_top = Len { kind: 1, v: 0 };
+    t.margin_bottom = Len { kind: 1, v: 0 };
+    t.margin_left = Len { kind: 1, v: 0 };
+    t.margin_right = Len { kind: 1, v: 0 };
+    t
+}
+
+fn fi_maxc0<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, it: &FItem) -> u64
+    ensures { result ≡ specs.fi_maxc0 (F-Fonts.fm fonts.now) items.now tx w it.now }
+{
+    if it.lo < it.hi && it.hi <= items.len() {
+        if it.el {
+            fit_w(fonts, ts_of(fonts, it.s, it.e), sat(w), &items[it.lo + 1..it.hi])
+        } else {
+            fit_w(fonts, tx, sat(w), &items[it.lo..it.hi])
+        }
+    } else {
+        0
+    }
+}
+
+fn fi_outw0<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, it: &FItem) -> u64
+    ensures { result ≡ specs.fi_outw0 (F-Fonts.fm fonts.now) items.now tx w it.now }
+{
+    fa(fa(fi_maxc0(fonts, items, tx, w, it), fi_hp(it)), fa(fi_mg(it, it.s.margin_left, w), fi_mg(it, it.s.margin_right, w)))
+}
+
+fn mw_step0<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, g: u64, st: (u64, usize), it: &FItem) -> (u64, usize)
+    ensures { result ≡ specs.mw_step0 (F-Fonts.fm fonts.now) items.now tx w g st it.now }
+{
+    if it.abs {
+        st
+    } else {
+        (fa(fa(st.0, if st.1 == 0 { 0 } else { g }), fi_outw0(fonts, items, tx, w, it)), finc(st.1))
+    }
+}
+
+/// A nested row flex container's max-content inner width (`specs.fx_maxw0`).
+fn fx_maxw0<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, g: u64, its: &[FItem]) -> u64
+    ensures { result ≡ specs.fx_maxw0 (F-Fonts.fm fonts.now) items.now tx w g its.now }
+{
+    let mut st: (u64, usize) = (0, 0);
+    for it in its {
+        st = mw_step0(fonts, items, tx, w, g, st, it);
+    }
+    st.0
+}
+
+fn fi_rowf(it: &FItem) -> bool
+    ensures { result ≡ specs.fi_rowf it.now }
+{
+    it.el && isflex(&it.s) && it.e.flex_dir < 2
+}
+
+/// An item's max-content width (`specs.fi_maxc`): a row flex container's items side by side.
+fn fi_maxc<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, it: &FItem) -> u64
+    ensures { result ≡ specs.fi_maxc (F-Fonts.fm fonts.now) items.now tx w it.now }
+{
+    if fi_rowf(it) {
+        let sc = fx_scan(items, it.lo, close_of(items, it.lo, it.hi), it.s);
+        fx_maxw0(fonts, items, ts_of(fonts, it.s, it.e), w, px_of(it.e.col_gap, sat(w)), sc.its.as_slice())
+    } else {
+        fi_maxc0(fonts, items, tx, w, it)
+    }
+}
+
+fn fi_outw<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, it: &FItem) -> u64
+    ensures { result ≡ specs.fi_outw (F-Fonts.fm fonts.now) items.now tx w it.now }
+{
+    fa(fa(fi_maxc(fonts, items, tx, w, it), fi_hp(it)), fa(fi_mg(it, it.s.margin_left, w), fi_mg(it, it.s.margin_right, w)))
+}
+
+fn mw_step<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, row: bool, g: u64, st: (u64, usize), it: &FItem) -> (u64, usize)
+    ensures { result ≡ specs.mw_step (F-Fonts.fm fonts.now) items.now tx w row g st it.now }
+{
+    if it.abs {
+        st
+    } else if row {
+        (fa(fa(st.0, if st.1 == 0 { 0 } else { g }), fi_outw(fonts, items, tx, w, it)), finc(st.1))
+    } else {
+        (fmax(st.0, fi_outw(fonts, items, tx, w, it)), finc(st.1))
+    }
+}
+
+fn fx_maxw<F: Fonts>(fonts: &F, items: &[Item], tx: TS, w: u64, row: bool, g: u64, its: &[FItem]) -> u64
+    ensures { result ≡ specs.fx_maxw (F-Fonts.fm fonts.now) items.now tx w row g its.now }
+{
+    let mut st: (u64, usize) = (0, 0);
+    for it in its {
+        st = mw_step(fonts, items, tx, w, row, g, st, it);
+    }
+    st.0
+}
+
+fn f_iw<F: Fonts>(fonts: &F, items: &[Item], s: Style, ex: Ext, cw0: u32, its: &[FItem]) -> u64
+    ensures { result ≡ specs.f_iw (F-Fonts.fm fonts.now) items.now s ex cw0 its.now }
+{
+    let cw = cw0 as u64;
+    if s.display == 13 && is_auto(s.width) {
+        let used = mlv(s, cw) + mrv(s, cw) + hpad(s);
+        let avail = ss(cw, used);
+        wclamp(s, cw, fmin(avail, sat(fx_maxw(fonts, items, ts_of(fonts, s, ex), cw, ex.flex_dir < 2, px_of(ex.col_gap, cw), its))))
+    } else {
+        used_w(s, cw)
+    }
+}
+
+fn fc_mk<F: Fonts>(fonts: &F, s: Style, ex: Ext, lo: usize, iw: u64, oh: Option<u64>) -> FC
+    ensures { result ≡ specs.fc_mk (F-Fonts.fm fonts.now) s ex lo iw oh }
+{
+    let row = ex.flex_dir < 2;
+    let ih = sat(opt_or(oh, 0));
+    FC {
+        s,
+        e: ex,
+        tx: ts_of(fonts, s, ex),
+        row,
+        rev: ex.flex_dir == 1 || ex.flex_dir == 3,
+        wrap: ex.flex_wrap != 0,
+        wrev: ex.flex_wrap == 2,
+        iw,
+        g: if row { px_of(ex.col_gap, sat(iw)) } else { px_of(ex.row_gap, ih) },
+        cg: if row { px_of(ex.row_gap, ih) } else { px_of(ex.col_gap, sat(iw)) },
+        ihd: opt_is(oh),
+        ih,
+        cx0: add32(s.border_left, s.padding_left),
+        cy0: add32(s.border_top, s.padding_top),
+        lo,
+    }
+}
+
+fn fl_ctx<F: Fonts>(fonts: &F, items: &[Item], lo: usize, cw: u32, s: Style, ex: Ext, its: &[FItem]) -> FC
+    ensures { result ≡ specs.fl_ctx (F-Fonts.fm fonts.now) items.now lo cw s ex its.now }
+{
+    let iw = sat(f_iw(fonts, items, s, ex, cw, its));
+    fc_mk(fonts, s, ex, lo, iw, hspec(s, false, 0))
+}
+
+// ---- measuring
+
+fn fi_minc<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, f: u32) -> u64
+    ensures { result ≡ specs.fi_minc (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now it.now }
+{
+    if it.el {
+        let l = drive(fonts, items, it.lo, it.hi, 0, vh, c.s, cell_root(it.s), root_ext(it.e), true, false, 0, f);
+        ss(m1_of(&l, true, it.lo), it.s.border_left as u64 + it.s.padding_left as u64)
+    } else {
+        let l = drive(fonts, items, it.lo, it.hi, 0, vh, c.s, c.s, c.e, false, false, 0, f);
+        m1_of(&l, false, it.lo)
+    }
+}
+
+fn fstr(c: &FC, it: &FItem) -> bool
+    ensures { result ≡ specs.fstr c.now it.now }
+{
+    f_al(&c.e, it) == 0
+        && (!it.el
+            || if c.row {
+                it.s.height.kind != 1 && !is_auto(it.s.margin_top) && !is_auto(it.s.margin_bottom)
+            } else {
+                is_auto(it.s.width) && !is_auto(it.s.margin_left) && !is_auto(it.s.margin_right)
+            })
+}
+
+fn fx_of(c: &FC, it: &FItem, k: usize, base: u64, mn: u64, mx: u64, cr: u64) -> FX
+    ensures { result ≡ specs.fx_of c.now it.now k base mn mx cr }
+{
+    let s = it.s;
+    let iw = c.iw;
+    FX {
+        it: *it,
+        k,
+        base,
+        hyp: fclamp(mn, mx, base),
+        mn,
+        mx,
+        fg: if it.el { fmin(it.e.grow as u64, 1048576) } else { 0 },
+        fs: if it.el { fmin(it.e.shrink as u64, 1048576) } else { 100 },
+        ms: if c.row {
+            if c.rev { fi_mg(it, s.margin_right, iw) } else { fi_mg(it, s.margin_left, iw) }
+        } else if c.rev {
+            fi_mg(it, s.margin_bottom, iw)
+        } else {
+            fi_mg(it, s.margin_top, iw)
+        },
+        me: if c.row {
+            if c.rev { fi_mg(it, s.margin_left, iw) } else { fi_mg(it, s.margin_right, iw) }
+        } else if c.rev {
+            fi_mg(it, s.margin_top, iw)
+        } else {
+            fi_mg(it, s.margin_bottom, iw)
+        },
+        pp: if c.row { fi_hp(it) } else { fi_vp(it) },
+        mas: if c.row {
+            if c.rev { fi_au(it, s.margin_right) } else { fi_au(it, s.margin_left) }
+        } else if c.rev {
+            fi_au(it, s.margin_bottom)
+        } else {
+            fi_au(it, s.margin_top)
+        },
+        mae: if c.row {
+            if c.rev { fi_au(it, s.margin_left) } else { fi_au(it, s.margin_right) }
+        } else if c.rev {
+            fi_au(it, s.margin_top)
+        } else {
+            fi_au(it, s.margin_bottom)
+        },
+        cs: if c.row {
+            if c.wrev { fi_mg(it, s.margin_bottom, iw) } else { fi_mg(it, s.margin_top, iw) }
+        } else if c.wrev {
+            fi_mg(it, s.margin_right, iw)
+        } else {
+            fi_mg(it, s.margin_left, iw)
+        },
+        ce: if c.row {
+            if c.wrev { fi_mg(it, s.margin_top, iw) } else { fi_mg(it, s.margin_bottom, iw) }
+        } else if c.wrev {
+            fi_mg(it, s.margin_left, iw)
+        } else {
+            fi_mg(it, s.margin_right, iw)
+        },
+        cp: if c.row { fi_vp(it) } else { fi_hp(it) },
+        cas: if c.row {
+            if c.wrev { fi_au(it, s.margin_bottom) } else { fi_au(it, s.margin_top) }
+        } else if c.wrev {
+            fi_au(it, s.margin_right)
+        } else {
+            fi_au(it, s.margin_left)
+        },
+        cae: if c.row {
+            if c.wrev { fi_au(it, s.margin_top) } else { fi_au(it, s.margin_bottom) }
+        } else if c.wrev {
+            fi_au(it, s.margin_left)
+        } else {
+            fi_au(it, s.margin_right)
+        },
+        cross: cr,
+        st: fstr(c, it),
+        al: f_al(&c.e, it),
+    }
+}
+
+fn fb_row(c: &FC, it: &FItem, mx0: u64) -> u64
+    ensures { result ≡ specs.fb_row c.now it.now mx0 }
+{
+    if it.el && (it.e.basis.kind == 1 || it.e.basis.kind == 2) {
+        content_of(it.s, hpad(it.s), px_of(it.e.basis, sat(c.iw)))
+    } else if it.el && it.e.basis.kind == 0 {
+        opt_or(wspec(it.s, sat(c.iw)), mx0)
+    } else {
+        mx0
+    }
+}
+
+fn fmx_row(c: &FC, it: &FItem) -> u64
+    ensures { result ≡ specs.fmx_row c.now it.now }
+{
+    if it.el && !is_auto(it.s.max_width) { cut40(content_of(it.s, hpad(it.s), px_of(it.s.max_width, sat(c.iw)))) } else { F40 }
+}
+
+fn fi_wsp(c: &FC, it: &FItem) -> Option<u64>
+    ensures { result ≡ specs.fi_wsp c.now it.now }
+{
+    if it.el { wspec(it.s, sat(c.iw)) } else { None }
+}
+
+fn fmn_row<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, mxm: u64, f: u32) -> u64
+    ensures { result ≡ specs.fmn_row (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now it.now mxm }
+{
+    if it.el && !is_auto(it.s.min_width) {
+        cut40(content_of(it.s, hpad(it.s), px_of(it.s.min_width, sat(c.iw))))
+    } else if !it.el || it.e.overflow == 0 {
+        fmin(fmin(cut40(fi_minc(fonts, items, vh, c, it, f)), opt_or(fi_wsp(c, it), F40)), mxm)
+    } else {
+        0
+    }
+}
+
+fn fm_row<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, k: usize, f: u32) -> FX
+    ensures { result ≡ specs.fm_row (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh c.now it.now k }
+{
+    let b = cut40(fb_row(c, it, fi_maxc(fonts, items, c.tx, c.iw, it)));
+    let mxm = fmx_row(c, it);
+    let mn = fmn_row(fonts, items, vh, c, it, mxm, f);
+    fx_of(c, it, k, b, mn, mxm, 0)
+}
+
+fn col_st(c: &FC, it: &FItem) -> bool
+    ensures { result ≡ specs.col_st c.now it.now }
+{
+    !c.wrap && fstr(c, it)
+}
+
+fn fcross<F: Fonts>(fonts: &F, items: &[Item], c: &FC, it: &FItem) -> u64
+    ensures { result ≡ specs.fcross (F-Fonts.fm fonts.now) items.now c.now it.now }
+{
+    if it.el {
+        if col_st(c, it) {
+            let w = sat(c.iw);
+            let used = mlv(it.s, w) + mrv(it.s, w) + hpad(it.s);
+            wclamp(it.s, w, ss(w, used))
+        } else if it.lo < it.hi && it.hi <= items.len() {
+            fl_u(fonts, sat(c.iw), ts_of(fonts, it.s, it.e), &items[it.lo + 1..it.hi])
+        } else {
+            0
+        }
+    } else if col_st(c, it) {
+        c.iw
+    } else {
+        fmin(c.iw, fi_maxc(fonts, items, c.tx, c.iw, it))
+    }
+}
+
+fn fch<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, w: u64, f: u32) -> u64
+    ensures { result ≡ specs.fch (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now it.now w }
+{
+    if it.el {
+        let l = drive(fonts, items, it.lo, it.hi, s32(sa(w, hpad(it.s))), vh, c.s, fi_root(it.s, w, auto_len()), root_ext(it.e), fi_ov(it), false, fi_mode(it), f);
+        ss(l.height as u64, vpad(it.s))
+    } else {
+        let l = drive(fonts, items, it.lo, it.hi, s32(w), vh, c.s, c.s, c.e, false, false, 0, f);
+        l.height as u64
+    }
+}
+
+fn fb_col(c: &FC, it: &FItem, ch: u64) -> u64
+    ensures { result ≡ specs.fb_col c.now it.now ch }
+{
+    if it.el && it.e.basis.kind == 1 {
+        content_of(it.s, vpad(it.s), it.e.basis.v as u64)
+    } else if it.el && it.e.basis.kind == 2 && c.ihd {
+        content_of(it.s, vpad(it.s), px_of(it.e.basis, sat(c.ih)))
+    } else if it.el && it.e.basis.kind == 0 && it.s.height.kind == 1 {
+        content_of(it.s, vpad(it.s), it.s.height.v as u64)
+    } else {
+        ch
+    }
+}
+
+fn fmx_col(it: &FItem) -> u64
+    ensures { result ≡ specs.fmx_col it.now }
+{
+    if it.el && it.s.max_height.kind == 1 { cut40(content_of(it.s, vpad(it.s), it.s.max_height.v as u64)) } else { F40 }
+}
+
+fn fmn_col(it: &FItem, ch: u64, mxm: u64) -> u64
+    ensures { result ≡ specs.fmn_col it.now ch mxm }
+{
+    if it.el && it.s.min_height.kind == 1 {
+        cut40(content_of(it.s, vpad(it.s), it.s.min_height.v as u64))
+    } else if !it.el || it.e.overflow == 0 {
+        let h = if it.el && it.s.height.kind == 1 { content_of(it.s, vpad(it.s), it.s.height.v as u64) } else { F40 };
+        fmin(fmin(ch, h), mxm)
+    } else {
+        0
+    }
+}
+
+fn fm_col<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, k: usize, f: u32) -> FX
+    ensures { result ≡ specs.fm_col (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh c.now it.now k }
+{
+    let cr = cut40(fcross(fonts, items, c, it));
+    let ch = cut40(fch(fonts, items, vh, c, it, cr, f));
+    let mxm = fmx_col(it);
+    fx_of(c, it, k, cut40(fb_col(c, it, ch)), fmn_col(it, ch, mxm), mxm, cr)
+}
+
+fn fm_one<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, k: usize, f: u32) -> FX
+    ensures { result ≡ specs.fm_one (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh c.now it.now k }
+{
+    if c.row { fm_row(fonts, items, vh, c, it, k, f) } else { fm_col(fonts, items, vh, c, it, k, f) }
+}
+
+fn fx_meas<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, its: &[FItem], f: u32) -> Vec<FX>
+    ensures { result ≡ specs.fx_meas (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh c.now its.now }
+{
+    let mut xs: Vec<FX> = Vec::new();
+    let mut k: usize = 0;
+    for it in its {
+        if !it.abs {
+            xs.push(fm_one(fonts, items, vh, c, it, k, f));
+        }
+        k = finc(k);
+    }
+    xs
+}
+
+// ---- order
+
+fn fx_ins(v: &[FX], x: FX) -> Vec<FX>
+    ensures { result ≡ specs.fx_ins v.now x }
+{
+    let mut out: Vec<FX> = Vec::new();
+    let mut done = false;
+    for y in v {
+        if !done && x.it.e.order < y.it.e.order {
+            out.push(x);
+            out.push(*y);
+            done = true;
+        } else {
+            out.push(*y);
+        }
+    }
+    if !done {
+        out.push(x);
+    }
+    out
+}
+
+fn fx_sort(xs: &[FX]) -> Vec<FX>
+    ensures { result ≡ specs.fx_sort xs.now }
+{
+    let mut s: Vec<FX> = Vec::new();
+    for x in xs {
+        s = fx_ins(s.as_slice(), *x);
+    }
+    s
+}
+
+// ---- lines
+
+fn fo(t: u64, x: &FX) -> u64
+    ensures { result ≡ specs.fo t x.now }
+{
+    fa(fa(fa(t, x.ms), x.me), x.pp)
+}
+
+fn fx_lines(xs: &[FX], im: u64, g: u64, wrap: bool) -> Vec<(usize, usize)>
+    ensures { result ≡ specs.fx_lines xs.now im g wrap }
+{
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut a: usize = 0;
+    let mut used: u64 = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        let o = fo(x.hyp, x);
+        if a < j && wrap && im < fa(fa(used, g), o) {
+            lines.push((a, j));
+            a = j;
+            used = o;
+        } else {
+            used = if j == a { o } else { fa(fa(used, g), o) };
+        }
+        j = finc(j);
+    }
+    if a < xs.len() {
+        lines.push((a, xs.len()));
+    }
+    lines
+}
+
+// ---- resolving flexible lengths
+
+fn inl_ab(a: usize, b: usize, j: usize) -> bool
+    ensures { result ≡ specs.inl_ab a b j }
+{
+    a <= j && j < b
+}
+
+fn gaps(g: u64, a: usize, b: usize) -> u64
+    ensures { result ≡ specs.gaps g a b }
+{
+    let n = if b > a { b - a } else { 0 };
+    let m = if n > 0 { n - 1 } else { 0 };
+    muldiv(g, m as u64, 1)
+}
+
+fn sum_hyp(xs: &[FX], a: usize, b: usize) -> u64
+    ensures { result ≡ specs.sum_hyp xs.now a b }
+{
+    let mut s: u64 = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            s = fa(s, fo(x.hyp, x));
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn fz0(gr: bool, x: &FX) -> bool
+    ensures { result ≡ specs.fz0 gr x.now }
+{
+    if gr { x.fg == 0 || x.hyp < x.base } else { x.fs == 0 || x.base < x.hyp }
+}
+
+fn r_init(xs: &[FX], a: usize, b: usize, gr: bool, t: &mut Vec<u64>, z: &mut Vec<bool>)
+    ensures init_t { t.new ≡ (specs.r_init xs.now a b gr (t.old, z.old)).0 }
+    ensures init_z { z.new ≡ (specs.r_init xs.now a b gr (t.old, z.old)).1 }
+{
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            let fz = fz0(gr, x);
+            set64(t, j, if fz { x.hyp } else { x.base });
+            setb(z, j, fz);
+        }
+        j = finc(j);
+    }
+}
+
+fn r_used(xs: &[FX], a: usize, b: usize, g: u64, t: &[u64], z: &[bool]) -> u64
+    ensures { result ≡ specs.r_used xs.now a b g (t.now, z.now) }
+{
+    let mut s: u64 = gaps(g, a, b);
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            s = fa(s, fo(if getb(z, j) { get64(t, j) } else { x.base }, x));
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn fac(gr: bool, x: &FX) -> u64
+    ensures { result ≡ specs.fac gr x.now }
+{
+    if gr { x.fg } else { fmin(x.fs, 1048576) * cut40(x.base) }
+}
+
+fn raw(gr: bool, x: &FX) -> u64
+    ensures { result ≡ specs.raw gr x.now }
+{
+    if gr { x.fg } else { x.fs }
+}
+
+fn r_sum(xs: &[FX], a: usize, b: usize, t: &[u64], z: &[bool], gr: bool, scaled: bool) -> u64
+    ensures { result ≡ specs.r_sum xs.now a b ((t.now, z.now)) gr scaled }
+{
+    let mut s: u64 = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) && !getb(z, j) {
+            s = sa(s, if scaled { fac(gr, x) } else { raw(gr, x) });
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn r_last(xs: &[FX], a: usize, b: usize, t: &[u64], z: &[bool]) -> usize
+    ensures { result ≡ specs.r_last xs.now a b ((t.now, z.now)) }
+{
+    let mut l: usize = b;
+    let mut j: usize = 0;
+    for _x in xs {
+        if inl_ab(a, b, j) && !getb(z, j) {
+            l = j;
+        }
+        j = finc(j);
+    }
+    l
+}
+
+fn r_free(gr: bool, im: u64, used: u64, free0: u64, sraw: u64) -> u64
+    ensures { result ≡ specs.r_free gr im used free0 sraw }
+{
+    let f = if gr { ss(im, used) } else { ss(used, im) };
+    if sraw < 100 { fmin(f, muldiv(free0, sraw, 100)) } else { f }
+}
+
+fn r_share(gr: bool, free: u64, sumf: u64, x: &FX) -> u64
+    ensures { result ≡ specs.r_share gr free sumf x.now }
+{
+    if sumf == 0 { 0 } else { muldiv(free, fac(gr, x), sumf) }
+}
+
+fn r_oth(xs: &[FX], a: usize, b: usize, t: &[u64], z: &[bool], gr: bool, free: u64, sumf: u64, last: usize) -> u64
+    ensures { result ≡ specs.r_oth xs.now a b ((t.now, z.now)) gr free sumf last }
+{
+    let mut s: u64 = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) && !getb(z, j) && j != last {
+            s = sa(s, r_share(gr, free, sumf, x));
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn r_sh(gr: bool, free: u64, sumf: u64, last: usize, oth: u64, j: usize, x: &FX) -> u64
+    ensures { result ≡ specs.r_sh gr free sumf last oth j x.now }
+{
+    if j == last {
+        if sumf == 0 { 0 } else { ss(free, oth) }
+    } else {
+        r_share(gr, free, sumf, x)
+    }
+}
+
+fn r_u(gr: bool, free: u64, sumf: u64, last: usize, oth: u64, j: usize, x: &FX) -> u64
+    ensures { result ≡ specs.r_u gr free sumf last oth j x.now }
+{
+    if gr { fa(x.base, r_sh(gr, free, sumf, last, oth, j, x)) } else { ss(x.base, r_sh(gr, free, sumf, last, oth, j, x)) }
+}
+
+fn r_c(gr: bool, free: u64, sumf: u64, last: usize, oth: u64, j: usize, x: &FX) -> u64
+    ensures { result ≡ specs.r_c gr free sumf last oth j x.now }
+{
+    fclamp(x.mn, x.mx, r_u(gr, free, sumf, last, oth, j, x))
+}
+
+fn r_viol(xs: &[FX], a: usize, b: usize, t: &[u64], z: &[bool], gr: bool, free: u64, sumf: u64, last: usize, oth: u64, up: bool) -> u64
+    ensures { result ≡ specs.r_viol xs.now a b ((t.now, z.now)) gr free sumf last oth up }
+{
+    let mut s: u64 = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) && !getb(z, j) {
+            let u = r_u(gr, free, sumf, last, oth, j, x);
+            let cv = r_c(gr, free, sumf, last, oth, j, x);
+            s = sa(s, if up { ss(cv, u) } else { ss(u, cv) });
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn rd_4(xs: &[FX], a: usize, b: usize, t: &mut Vec<u64>, z: &mut Vec<bool>, gr: bool, free: u64, sumf: u64, last: usize, oth: u64, pv: u64, nv: u64)
+    ensures new_t { t.new ≡ (specs.rd_4 xs.now a b (t.old, z.old) gr free sumf last oth pv nv).0 }
+    ensures new_z { z.new ≡ (specs.rd_4 xs.now a b (t.old, z.old) gr free sumf last oth pv nv).1 }
+{
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) && !getb(z.as_slice(), j) {
+            let u = r_u(gr, free, sumf, last, oth, j, x);
+            let cv = r_c(gr, free, sumf, last, oth, j, x);
+            set64(t, j, cv);
+            setb(z, j, pv == nv || (nv < pv && u < cv) || (pv < nv && cv < u));
+        }
+        j = finc(j);
+    }
+}
+
+fn r_round(xs: &[FX], a: usize, b: usize, im: u64, g: u64, gr: bool, free0: u64, t: &mut Vec<u64>, z: &mut Vec<bool>)
+    ensures round_t { t.new ≡ (specs.r_round xs.now a b im g gr free0 (t.old, z.old)).0 }
+    ensures round_z { z.new ≡ (specs.r_round xs.now a b im g gr free0 (t.old, z.old)).1 }
+{
+    let used = r_used(xs, a, b, g, t.as_slice(), z.as_slice());
+    let sraw = r_sum(xs, a, b, t.as_slice(), z.as_slice(), gr, false);
+    let free = r_free(gr, im, used, free0, sraw);
+    let sumf = r_sum(xs, a, b, t.as_slice(), z.as_slice(), gr, true);
+    let last = r_last(xs, a, b, t.as_slice(), z.as_slice());
+    let oth = r_oth(xs, a, b, t.as_slice(), z.as_slice(), gr, free, sumf, last);
+    let pv = r_viol(xs, a, b, t.as_slice(), z.as_slice(), gr, free, sumf, last, oth, true);
+    let nv = r_viol(xs, a, b, t.as_slice(), z.as_slice(), gr, free, sumf, last, oth, false);
+    rd_4(xs, a, b, t, z, gr, free, sumf, last, oth, pv, nv);
+}
+
+fn r_line(xs: &[FX], im: u64, g: u64, t: &mut Vec<u64>, z: &mut Vec<bool>, ab: (usize, usize))
+    ensures line_t { t.new ≡ (specs.r_line xs.now im g (t.old, z.old) ab).0 }
+    ensures line_z { z.new ≡ (specs.r_line xs.now im g (t.old, z.old) ab).1 }
+{
+    let a = ab.0;
+    let b = ab.1;
+    let gr = fa(sum_hyp(xs, a, b), gaps(g, a, b)) < im;
+    r_init(xs, a, b, gr, t, z);
+    let used0 = r_used(xs, a, b, g, t.as_slice(), z.as_slice());
+    let free0 = if gr { ss(im, used0) } else { ss(used0, im) };
+    let n = finc(if b > a { b - a } else { 0 });
+    let mut r: usize = 0;
+    while r < n {
+        r_round(xs, a, b, im, g, gr, free0, t, z);
+        r += 1;
+    }
+}
+
+fn falses(n: usize) -> Vec<bool>
+    ensures { result ≡ specs.falses n }
+{
+    let mut v: Vec<bool> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        v.push(false);
+        k += 1;
+    }
+    v
+}
+
+fn zeros(n: usize) -> Vec<u64>
+    ensures { result ≡ specs.zeros n }
+{
+    let mut v: Vec<u64> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        v.push(0);
+        k += 1;
+    }
+    v
+}
+
+/// The resolved flexible lengths (§9.7) of the items `xs` in `lines` (`specs.resolve_flex`).
+/// Theorem `clamped`: one size per item, each between the item's min and max main size.
+fn fx_resolve(xs: &[FX], lines: &[(usize, usize)], im: u64, g: u64) -> Vec<u64>
+    ensures { result ≡ specs.fx_resolve xs.now lines.now im g }
+    ensures named { result ≡ specs.resolve_flex xs.now lines.now im g }
+    ensures clamped { specs.clamped xs.now result ≡ true }
+{
+    let mut t = zeros(xs.len());
+    let mut z = falses(xs.len());
+    for ab in lines {
+        r_line(xs, im, g, &mut t, &mut z, *ab);
+    }
+    clamp_all(xs, t.as_slice())
+}
+
+/// Every item's size clamped to its min and max (`specs.cm`).
+fn clamp_all(xs: &[FX], t: &[u64]) -> Vec<u64>
+    ensures { result ≡ specs.cm xs.now t.now 0 }
+{
+    let mut out: Vec<u64> = Vec::new();
+    let mut j: usize = 0;
+    for x in xs {
+        out.push(fclamp(x.mn, x.mx, get64(t, j)));
+        j = finc(j);
+    }
+    out
+}
+
+// ---- main axis
+
+fn m_used(xs: &[FX], t: &[u64], g: u64, a: usize, b: usize) -> u64
+    ensures { result ≡ specs.m_used xs.now t.now g a b }
+{
+    let mut s: u64 = gaps(g, a, b);
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            s = fa(s, fo(get64(t, j), x));
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn n_auto(xs: &[FX], a: usize, b: usize) -> usize
+    ensures { result ≡ specs.n_auto xs.now a b }
+{
+    let mut s: usize = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            s = add_ws(add_ws(s, if x.mas { 1 } else { 0 }), if x.mae { 1 } else { 0 });
+        }
+        j = finc(j);
+    }
+    s
+}
+
+fn j_off(jc: u8, free: u64, n: u64) -> u64
+    ensures { result ≡ specs.j_off jc free n }
+{
+    if jc == 1 {
+        free
+    } else if jc == 2 {
+        free / 2
+    } else if jc == 4 && 0 < n {
+        free / n / 2
+    } else if jc == 5 {
+        free / sa(n, 1)
+    } else {
+        0
+    }
+}
+
+fn j_btw(jc: u8, free: u64, n: u64) -> u64
+    ensures { result ≡ specs.j_btw jc free n }
+{
+    if jc == 3 {
+        if 1 < n { free / (n - 1) } else { 0 }
+    } else if jc == 4 && 0 < n {
+        free / n
+    } else if jc == 5 {
+        free / sa(n, 1)
+    } else {
+        0
+    }
+}
+
+fn m_line(xs: &[FX], t: &[u64], im: u64, g: u64, jc: u8, rev: bool, p: &mut Vec<u64>, ab: (usize, usize))
+    ensures { p.new ≡ specs.m_line xs.now t.now im g jc rev p.old ab }
+{
+    let a = ab.0;
+    let b = ab.1;
+    let used = m_used(xs, t, g, a, b);
+    let mm = fmax(im, used);
+    let free = ss(im, used);
+    let na = n_auto(xs, a, b);
+    let n = (if b > a { b - a } else { 0 }) as u64;
+    let auto = 0 < na && 0 < free;
+    let sh = if auto { free / (na as u64) } else { 0 };
+    let off = if auto { 0 } else { j_off(jc, free, n) };
+    let btw = if auto { 0 } else { j_btw(jc, free, n) };
+    let mut cur = off;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            let st0 = fa(fa(cur, if x.mas { sh } else { 0 }), x.ms);
+            set64(p, j, st0);
+            cur = fa(fa(fa(fa(fa(st0, fa(get64(t, j), x.pp)), x.me), if x.mae { sh } else { 0 }), g), btw);
+        }
+        j = finc(j);
+    }
+    if rev {
+        m_rev(xs, t, a, b, mm, p);
+    }
+}
+
+/// A reverse direction: each border box mirrored in `mm`.
+fn m_rev(xs: &[FX], t: &[u64], a: usize, b: usize, mm: u64, p: &mut Vec<u64>)
+    ensures { p.new ≡ (foldl (specs.mr_step a b t.now mm) (p.old, 0) xs.now).0 }
+{
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            let v = ss(mm, fa(get64(p.as_slice(), j), fa(get64(t, j), x.pp)));
+            set64(p, j, v);
+        }
+        j = finc(j);
+    }
+}
+
+fn fx_mpos(xs: &[FX], t: &[u64], lines: &[(usize, usize)], im: u64, g: u64, jc: u8, rev: bool) -> Vec<u64>
+    ensures { result ≡ specs.fx_mpos xs.now t.now lines.now im g jc rev }
+{
+    let mut p = zeros(xs.len());
+    for ab in lines {
+        m_line(xs, t, im, g, jc, rev, &mut p, *ab);
+    }
+    p
+}
+
+// ---- cross sizes
+
+fn hc_el<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, it: &FItem, t: u64, o: Option<u64>, f: u32) -> u64
+    ensures { result ≡ specs.hc_el (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now it.now t o }
+{
+    match o {
+        Some(v) => v,
+        None => {
+            let l = drive(fonts, items, it.lo, it.hi, s32(sa(t, hpad(it.s))), vh, c.s, fi_root(it.s, t, auto_len()), root_ext(it.e), fi_ov(it), false, fi_mode(it), f);
+            hclamp(it.s, false, 0, ss(l.height as u64, vpad(it.s)))
+        }
+    }
+}
+
+fn hc_one<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, x: &FX, t: u64, f: u32) -> u64
+    ensures { result ≡ specs.hc_one (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now x.now t }
+{
+    if c.row {
+        if x.it.el {
+            cut40(hc_el(fonts, items, vh, c, &x.it, t, hspec(x.it.s, false, 0), f))
+        } else {
+            let l = drive(fonts, items, x.it.lo, x.it.hi, s32(t), vh, c.s, c.s, c.e, false, false, 0, f);
+            cut40(l.height as u64)
+        }
+    } else {
+        x.cross
+    }
+}
+
+fn fx_hcc<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, xs: &[FX], t: &[u64], f: u32) -> Vec<u64>
+    ensures { result ≡ specs.fx_hcc (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now xs.now t.now }
+{
+    let mut v: Vec<u64> = Vec::new();
+    let mut j: usize = 0;
+    for x in xs {
+        v.push(hc_one(fonts, items, vh, c, x, get64(t, j), f));
+        j = finc(j);
+    }
+    v
+}
+
+fn fco(v: u64, x: &FX) -> u64
+    ensures { result ≡ specs.fco v x.now }
+{
+    fa(fa(fa(v, x.cp), x.cs), x.ce)
+}
+
+fn lc_max(xs: &[FX], hcc: &[u64], a: usize, b: usize) -> u64
+    ensures { result ≡ specs.lc_go xs.now hcc.now a b }
+{
+    let mut m: u64 = 0;
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(a, b, j) {
+            m = fmax(m, fco(get64(hcc, j), x));
+        }
+        j = finc(j);
+    }
+    m
+}
+
+fn lc_one(c: &FC, xs: &[FX], hcc: &[u64], ab: (usize, usize)) -> u64
+    ensures { result ≡ specs.lc_one c.now xs.now hcc.now ab }
+{
+    if c.wrap {
+        lc_max(xs, hcc, ab.0, ab.1)
+    } else if c.row {
+        if c.ihd { c.ih } else { hclamp(c.s, false, 0, sat(lc_max(xs, hcc, ab.0, ab.1))) }
+    } else {
+        c.iw
+    }
+}
+
+fn fx_lcs(c: &FC, xs: &[FX], hcc: &[u64], lines: &[(usize, usize)]) -> Vec<u64>
+    ensures { result ≡ specs.fx_lcs c.now xs.now hcc.now lines.now }
+{
+    let mut l: Vec<u64> = Vec::new();
+    for ab in lines {
+        l.push(lc_one(c, xs, hcc, *ab));
+    }
+    l
+}
+
+fn lsum(g: u64, ls: &[u64]) -> u64
+    ensures { result ≡ specs.lsum g ls.now }
+{
+    let mut s: u64 = 0;
+    let mut k: usize = 0;
+    for v in ls {
+        s = fa(fa(s, if k == 0 { 0 } else { g }), *v);
+        k = finc(k);
+    }
+    s
+}
+
+fn f_ic(c: &FC, lcs: &[u64]) -> u64
+    ensures { result ≡ specs.f_ic c.now lcs.now }
+{
+    if c.row {
+        if c.ihd { c.ih } else { hclamp(c.s, false, 0, sat(lsum(c.cg, lcs))) }
+    } else {
+        c.iw
+    }
+}
+
+fn ac_off(ac: u8, free: u64, n: u64) -> u64
+    ensures { result ≡ specs.ac_off ac free n }
+{
+    if ac == 2 {
+        free
+    } else if ac == 3 {
+        free / 2
+    } else if ac == 5 && 0 < n {
+        free / n / 2
+    } else if ac == 6 {
+        free / sa(n, 1)
+    } else {
+        0
+    }
+}
+
+fn ac_btw(ac: u8, free: u64, n: u64) -> u64
+    ensures { result ≡ specs.ac_btw ac free n }
+{
+    if ac == 4 {
+        if 1 < n { free / (n - 1) } else { 0 }
+    } else if ac == 5 && 0 < n {
+        free / n
+    } else if ac == 6 {
+        free / sa(n, 1)
+    } else {
+        0
+    }
+}
+
+/// The lines' cross positions and sizes.
+/// The lines' cross positions and sizes (`specs.fx_lpos`). Theorem `lines`: the lines do not
+/// overlap on the cross axis: each line starts at or after the end of the one before
+/// (`specs.lines_apart`, ends saturating at 2^40), in logical order (`wrap-reverse` mirrors them
+/// when the items are placed).
+fn fx_lpos(c: &FC, lcs: &[u64], ic: u64) -> (Vec<u64>, Vec<u64>)
+    ensures { result ≡ specs.fx_lpos c.now lcs.now ic }
+    ensures lines { specs.lines_apart result.0 result.1 ≡ true }
+{
+    let n = lcs.len() as u64;
+    let free = ss(ic, lsum(c.cg, lcs));
+    let st = c.wrap && c.e.align_content == 0 && 0 < n;
+    let add = if st { free / n } else { 0 };
+    let rem = if st { free % n } else { 0 };
+    let btw = if c.wrap { ac_btw(c.e.align_content, free, n) } else { 0 };
+    let cur = if c.wrap { ac_off(c.e.align_content, free, n) } else { 0 };
+    lp_loop(c.cg, n, add, rem, btw, cur, lcs)
+}
+
+fn lp_loop(cg: u64, n: u64, add: u64, rem: u64, btw: u64, cur0: u64, lcs: &[u64]) -> (Vec<u64>, Vec<u64>)
+    ensures { result ≡ specs.lp_fin (foldl (specs.lp_step cg n add rem btw) ([], [], cur0, 0) lcs.now) }
+    ensures apart { specs.lines_apart result.0 result.1 ≡ true }
+{
+    lpl_go(cg, n, add, rem, btw, cur0, lcs)
+}
+
+fn lpl_go(cg: u64, n: u64, add: u64, rem: u64, btw: u64, cur0: u64, lcs: &[u64]) -> (Vec<u64>, Vec<u64>)
+    ensures { result ≡ specs.lp_fin (foldl (specs.lp_step cg n add rem btw) ([], [], cur0, 0) lcs.now) }
+{
+    let mut ps: Vec<u64> = Vec::new();
+    let mut sz: Vec<u64> = Vec::new();
+    let mut cur = cur0;
+    let mut k: usize = 0;
+    for v in lcs {
+        let k1 = finc(k);
+        let lv = fa(*v, fa(add, if (k1 as u64) == n { rem } else { 0 }));
+        ps.push(cur);
+        sz.push(lv);
+        cur = fa(fa(fa(cur, lv), cg), btw);
+        k = k1;
+    }
+    (ps, sz)
+}
+
+// ---- placing across
+
+fn al_off(al: u8, free: u64) -> u64
+    ensures { result ≡ specs.al_off al free }
+{
+    if al == 2 { free } else if al == 3 { free / 2 } else { 0 }
+}
+
+fn cclamp(c: &FC, x: &FX, v: u64) -> u64
+    ensures { result ≡ specs.cclamp c.now x.now v }
+{
+    if x.it.el {
+        if c.row { hclamp(x.it.s, false, 0, sat(v)) } else { wclamp(x.it.s, sat(c.iw), sat(v)) }
+    } else {
+        v
+    }
+}
+
+fn fp_mk(c: &FC, x: &FX, mp: u64, t: u64, lp: u64, ls: u64, mm: u64, cc: u64) -> FP
+    ensures { result ≡ specs.fp_mk c.now x.now mp t lp ls mm cc }
+{
+    let free = ss(ls, fco(cc, x));
+    let off = if x.st {
+        0
+    } else if x.cas && x.cae {
+        free / 2
+    } else if x.cas {
+        free
+    } else if x.cae {
+        0
+    } else {
+        al_off(x.al, free)
+    };
+    let p = fa(fa(lp, off), x.cs);
+    let cb = fa(cc, x.cp);
+    FP { mp, mb: fa(t, x.pp), mc: t, cc, cb, cp: if c.wrev { ss(mm, fa(p, cb)) } else { p } }
+}
+
+fn fp_x(c: &FC, t: &[u64], mp: &[u64], hcc: &[u64], lp: u64, ls: u64, mm: u64, x: &FX, j: usize) -> FP
+    ensures { result ≡ specs.fp_x c.now t.now mp.now hcc.now lp ls mm x.now j }
+{
+    let cc = if x.st { cut40(cclamp(c, x, ss(ss(ss(ls, x.cs), x.ce), x.cp))) } else { get64(hcc, j) };
+    fp_mk(c, x, get64(mp, j), get64(t, j), lp, ls, mm, cc)
+}
+
+fn fp_line(c: &FC, xs: &[FX], t: &[u64], mp: &[u64], hcc: &[u64], lp: u64, ls: u64, mm: u64, ps: &mut Vec<FP>, ab: (usize, usize))
+    ensures { ps.new ≡ specs.fp_lgo c.now xs.now t.now mp.now hcc.now ab.0 ab.1 lp ls mm ps.old }
+{
+    let mut j: usize = 0;
+    for x in xs {
+        if inl_ab(ab.0, ab.1, j) {
+            let p = fp_x(c, t, mp, hcc, lp, ls, mm, x, j);
+            setfp(ps, x.k, p);
+        }
+        j = finc(j);
+    }
+}
+
+fn fx_places(c: &FC, xs: &[FX], t: &[u64], mp: &[u64], hcc: &[u64], lines: &[(usize, usize)], lps: &[u64], lsz: &[u64], ic: u64, n: usize) -> Vec<FP>
+    ensures { result ≡ specs.fx_places c.now xs.now t.now mp.now hcc.now lines.now (lps.now, lsz.now) ic n }
+{
+    let mut ps: Vec<FP> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        ps.push(fp0());
+        k += 1;
+    }
+    let mm = fmax(ic, lsum(c.cg, lsz));
+    let mut l: usize = 0;
+    for ab in lines {
+        fp_line(c, xs, t, mp, hcc, get64(lps, l), get64(lsz, l), mm, &mut ps, *ab);
+        l = finc(l);
+    }
+    ps
+}
+
+// ---- laying the items out
+
+fn fp_px(c: &FC, p: &FP) -> u32
+    ensures { result ≡ specs.fp_px c.now p.now }
+{
+    add32(c.cx0, s32(if c.row { p.mp } else { p.cp }))
+}
+
+fn fp_py(c: &FC, p: &FP) -> u32
+    ensures { result ≡ specs.fp_py c.now p.now }
+{
+    add32(c.cy0, s32(if c.row { p.cp } else { p.mp }))
+}
+
+fn fp_w(c: &FC, p: &FP) -> u32
+    ensures { result ≡ specs.fp_w c.now p.now }
+{
+    s32(if c.row { p.mb } else { p.cb })
+}
+
+fn fp_rw(c: &FC, p: &FP) -> u32
+    ensures { result ≡ specs.fp_rw c.now p.now }
+{
+    s32(if c.row { p.mc } else { p.cc })
+}
+
+fn fp_rh(c: &FC, p: &FP) -> u32
+    ensures { result ≡ specs.fp_rh c.now p.now }
+{
+    s32(if c.row { p.cc } else { p.mc })
+}
+
+fn fl_one<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, p: FP, it: &FItem, l: &mut Layout, f: u32)
+    ensures { l.new ≡ specs.fl_one (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now p it.now l.old }
+{
+    let bfc = s32(sa(c.lo as u64, 1));
+    if it.abs {
+        let sub = drive(fonts, items, it.lo, it.hi, s32(c.iw), vh, c.s, c.s, c.e, false, false, 0, f);
+        add_sub_t(l, &sub, c.cx0, c.cy0, 1, 0, bfc, false);
+    } else {
+        let rs = fi_root(it.s, fp_rw(c, &p) as u64, len_px(fp_rh(c, &p) as u64));
+        let sub = drive(fonts, items, it.lo, it.hi, fp_w(c, &p), vh, c.s, rs, root_ext(it.e), fi_ov(it), false, fi_mode(it), f);
+        add_sub_t(l, &sub, fp_px(c, &p), fp_py(c, &p), 1, 0, bfc, false);
+    }
+}
+
+fn fl_items<F: Fonts>(fonts: &F, items: &[Item], vh: u32, c: &FC, ps: &[FP], its: &[FItem], l: &mut Layout, f: u32)
+    ensures { l.new ≡ specs.fl_go (specs.drive (F-Fonts.fm fonts.now) f items.now) vh c.now ps.now its.now l.old }
+{
+    let mut k: usize = 0;
+    for it in its {
+        fl_one(fonts, items, vh, c, getfp(ps, k), it, l, f);
+        k = finc(k);
+    }
+}
+
+fn fl_end(c: &FC, l: &mut Layout, ih: u64)
+    ensures { l.new ≡ specs.fl_end c.now l.old ih }
+{
+    let bw = s32(fa(c.iw, hpad(c.s)));
+    let bh = s32(fa(ih, vpad(c.s)));
+    let tf = bframe(c.lo, 0, 0, 0, bw, bh, &c.s, &c.e, true, 0);
+    if 0 < l.boxes.len() {
+        l.boxes[0] = bpaint(&tf);
+    }
+    l.frags.push(tf);
+    l.height = add32(0, bh);
+}
+
+/// The flex container opened at item `lo` (its `Close` before `e`): `specs.flex_el`.
+pub(crate) fn flex_el<F: Fonts>(fonts: &F, items: &[Item], lo: usize, e: usize, cw: u32, vh: u32, s: Style, ex: Ext, ss0: Style, f: u32) -> Layout
+    ensures { result ≡ specs.flex_el (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo e cw vh s ex ss0 }
+{
+    let sc = fx_scan(items, lo, close_of(items, lo, e), ss0);
+    fe_1(fonts, items, lo, cw, vh, s, ex, sc.its.as_slice(), f)
+}
+
+fn fe_1<F: Fonts>(fonts: &F, items: &[Item], lo: usize, cw: u32, vh: u32, s: Style, ex: Ext, its: &[FItem], f: u32) -> Layout
+    ensures { result ≡ specs.fe_1 (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo cw vh s ex its.now }
+{
+    let c = fl_ctx(fonts, items, lo, cw, s, ex, its);
+    fe_2(fonts, items, vh, its, &c, f)
+}
+
+// The pipeline, one function per spec step (`specs.fe_2` .. `specs.fe_9`).
+fn fe_2<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, f: u32) -> Layout
+    ensures { result ≡ specs.fe_2 (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh its.now c.now }
+{
+    let xs0 = fx_meas(fonts, items, vh, c, its, f);
+    let xs = fx_sort(xs0.as_slice());
+    fe_3(fonts, items, vh, its, c, xs.as_slice(), f)
+}
+
+fn fe_3<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, xs: &[FX], f: u32) -> Layout
+    ensures { result ≡ specs.fe_3 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now xs.now }
+{
+    let im = f_im(c, xs);
+    fe_4(fonts, items, vh, its, c, xs, im, f)
+}
+
+fn fe_4<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, xs: &[FX], im: u64, f: u32) -> Layout
+    ensures { result ≡ specs.fe_4 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now xs.now im }
+{
+    let lines = fx_lines(xs, im, c.g, c.wrap);
+    fe_5(fonts, items, vh, its, c, xs, im, lines.as_slice(), f)
+}
+
+fn fe_5<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, xs: &[FX], im: u64, lines: &[(usize, usize)], f: u32) -> Layout
+    ensures { result ≡ specs.fe_5 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now xs.now im lines.now }
+{
+    let t = fx_resolve(xs, lines, im, c.g);
+    fe_6(fonts, items, vh, its, c, xs, im, lines, t.as_slice(), f)
+}
+
+fn fe_6<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, xs: &[FX], im: u64, lines: &[(usize, usize)], t: &[u64], f: u32) -> Layout
+    ensures { result ≡ specs.fe_6 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now xs.now im lines.now t.now }
+{
+    let mp = fx_mpos(xs, t, lines, im, c.g, c.e.justify, c.rev);
+    let hcc = fx_hcc(fonts, items, vh, c, xs, t, f);
+    fe_7(fonts, items, vh, its, c, xs, im, lines, t, mp.as_slice(), hcc.as_slice(), f)
+}
+
+fn fe_7<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, xs: &[FX], im: u64, lines: &[(usize, usize)], t: &[u64], mp: &[u64], hcc: &[u64], f: u32) -> Layout
+    ensures { result ≡ specs.fe_7 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now xs.now im lines.now t.now mp.now hcc.now }
+{
+    let lcs = fx_lcs(c, xs, hcc, lines);
+    let ic = f_ic(c, lcs.as_slice());
+    fe_8(fonts, items, vh, its, c, xs, im, lines, t, mp, hcc, lcs.as_slice(), ic, f)
+}
+
+fn fe_8<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, xs: &[FX], im: u64, lines: &[(usize, usize)], t: &[u64], mp: &[u64], hcc: &[u64], lcs: &[u64], ic: u64, f: u32) -> Layout
+    ensures { result ≡ specs.fe_8 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now xs.now im lines.now t.now mp.now hcc.now lcs.now ic }
+{
+    let lp = fx_lpos(c, lcs, ic);
+    let lps = lp.0;
+    let lsz = lp.1;
+    let ps = fx_places(c, xs, t, mp, hcc, lines, lps.as_slice(), lsz.as_slice(), ic, its.len());
+    fe_9(fonts, items, vh, its, c, if c.row { ic } else { im }, ps.as_slice(), f)
+}
+
+fn fe_9<F: Fonts>(fonts: &F, items: &[Item], vh: u32, its: &[FItem], c: &FC, ih: u64, ps: &[FP], f: u32) -> Layout
+    ensures { result ≡ specs.fe_9 (specs.drive (F-Fonts.fm fonts.now) f items.now) vh its.now c.now ih ps.now }
+{
+    let mut l = empty();
+    l.boxes.push(blank_paint());
+    fl_items(fonts, items, vh, c, ps, its, &mut l, f);
+    fl_end(c, &mut l, ih);
+    l
+}
+
+fn f_im(c: &FC, xs: &[FX]) -> u64
+    ensures { result ≡ specs.f_im c.now xs.now }
+{
+    if c.row {
+        c.iw
+    } else if c.ihd {
+        c.ih
+    } else {
+        cut40(hclamp(c.s, false, 0, sat(fa(sum_hyp(xs, 0, xs.len()), gaps(c.g, 0, xs.len())))))
+    }
+}
+
+/// A flex item that is a flex container (`drive` mode 2): `specs.flex`.
+pub(crate) fn flex<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, cw: u32, vh: u32, s: Style, ex: Ext, f: u32) -> Layout
+    ensures { result ≡ specs.flex (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo hi cw vh s ex }
+{
+    let end = if hi < items.len() { hi } else { items.len() };
+    if lo < end {
+        match opened(&items[lo]) {
+            Some(p) => flex_el(fonts, items, lo, end, cw, vh, s, ex, p.0, f),
+            None => empty(),
+        }
+    } else {
+        empty()
+    }
+}
