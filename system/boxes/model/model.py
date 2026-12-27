@@ -1265,6 +1265,24 @@ def display_list(l, fonts, npics, sy0, sw, sh):
                         push(0, bx, by + b - b // 3, f.w, t, c, 0)
                     if f.deco & 4:
                         push(0, bx, by, f.w, t, c, 0)
+                # Wave 72 (src/deco.rt `gap_frag`): the lines run on under the space to the next
+                # word of the same run on the same line.
+                if fi + 1 < len(l.frags):
+                    n = l.frags[fi + 1]
+                    a, e = f.x + f.w, n.x
+                    if (n.kind == 2 and f.deco != 0 and n.deco == f.deco and n.color == f.color and visible
+                            and n.y == f.y and n.h == f.h and n.layer == f.layer and n.fix == f.fix
+                            and (f.src == n.src or (f.ib != 0 and f.ib == n.ib)) and a < e and e - a <= f.h):
+                        bx, by, h = BIAS + a, BIAS + f.y - sy, f.h
+                        b = min(f.base, h)
+                        t = h // 16 if h // 16 > 1 else 1
+                        c = f.color | 0xFF000000
+                        if f.deco & 1:
+                            push(0, bx, by + b + (h - b) // 3, e - a, t, c, 0)
+                        if f.deco & 2:
+                            push(0, bx, by + b - b // 3, e - a, t, c, 0)
+                        if f.deco & 4:
+                            push(0, bx, by, e - a, t, c, 0)
             elif f.kind == 3:
                 if not visible:
                     pass
@@ -2460,23 +2478,32 @@ def cut40(v):
     return min(v, C40)
 
 
-def distribute(cmin, cmax, inner):
+def distribute(cmin, cmax, inner, cfix=None):
+    # Wave 72: cfix[c] 1 marks a column with a px width; with room beyond the preferred widths,
+    # only the other columns share it (when their preferred widths sum to more than 0).
     n = min(len(cmin), len(cmax))
     out = []
     if n == 0:
         return out
+    cfix = cfix or []
+    fx = lambda c: cfix[c] if c < len(cfix) else 0
     inner = cut40(inner)
-    smin = smax = 0
+    smin = smax = sw = 0
     for c in range(n):
         smin = cut40(smin + cut40(cmin[c]))
         smax = cut40(smax + cut40(max(cmin[c], cmax[c])))
+        if fx(c) == 0:
+            sw = cut40(sw + cut40(max(cmin[c], cmax[c])))
     tot = 0
     for c in range(n):
         lo = cut40(cmin[c])
         hi = cut40(max(cmin[c], cmax[c]))
         if inner >= smax:
             extra = inner - smax
-            v = cut40(hi + muldiv(extra, hi, smax)) if smax > 0 else cut40(hi + extra // n)
+            if sw > 0:
+                v = cut40(hi + muldiv(extra, hi, sw)) if fx(c) == 0 else hi
+            else:
+                v = cut40(hi + muldiv(extra, hi, smax)) if smax > 0 else cut40(hi + extra // n)
         elif inner > smin and smax > smin:
             v = cut40(lo + muldiv(inner - smin, sub(hi, lo), smax - smin))
         else:
@@ -2573,7 +2600,11 @@ def table(items, lo, hi, cw, vh, root, fuel):
     else:
         wc = max(min(maxsum, avail), minsum)
     inner = sub(wc, nsp)
-    colw = distribute(cmin, cmax, inner)
+    cfix = [0] * ncol
+    for c in cells:
+        if c.span == 1 and c.el and c.s.width.kind == 1 and c.col < ncol:
+            cfix[c.col] = 1
+    colw = distribute(cmin, cmax, inner, cfix)
     colx = []
     x = sp
     for j in range(ncol):

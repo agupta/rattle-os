@@ -531,6 +531,40 @@ items' nested layouts in that order (it walks the scan, not the sorted list), an
 and selection follow the DOM in browsers too. `layout_full-text` and `words` (wave 63) cover flex
 containers, so render's `covered` holds on flex pages without premise.
 
+## Wave 72 (hn): what changed
+
+**Fixed-width table columns keep their width.** In the automatic table layout, when the table is
+wider than its columns' preferred widths, the room left over used to be shared by every column in
+proportion to its preferred width, so a cell with `width: 24px` (Hacker News' logo cell) grew
+with the rest. Now a column holding a cell of one column with a px `width` (`t_fixed`, a 0/1
+vector) keeps its preferred width and only the other columns share the room (in proportion to
+their preferred widths, `dsumw` their sum), as Chrome and Firefox do; when every column is
+px-wide (`dsumw` 0) the room is shared as before (`dcol`, `dsumw`, `dcols`, `dist_n`,
+`distribute`, `tc_sums`, `tc_mms` in `specs/Compose.antt` gained the `cfix` and `sw`
+arguments). Proved: `t_fixed`, `dsumw`, `dcol`, `dcols`, `distribute` ≡ their specs, and
+`distribute`'s `fills` clause (`distribute-covers` in `lemmas/Table.antt`, restated with `cfix`:
+the widths still sum to at least the inner width whenever the least widths fit) — its proof
+uses only the final fix-up (`dist_fix`), so the new sharing did not touch it. Tested:
+`w56_distribute` gained a px column beside an auto one (`[20, 75, 25]` for 120 px) and an
+all-px case (shared as before). The Python model (`model/model.py`'s `distribute` and `table`)
+does the same.
+
+**A text decoration runs under the spaces of its run.** The painter drew each word's underline
+(or line-through, overline) across the word only, so a multi-word link looked like several. Now
+after each word it also draws the lines across the gap to the next word when that word is on the
+same line (same top, height, layer), has the same lines and colour, and comes from the same text
+item or the same decorated inline element, and the gap is at most a line height
+(`src/deco.rt`, `gap_frag`); the result is one unbroken line per run of a line. Two separately
+underlined elements with a plain space between them keep their gap (the space is not theirs).
+Proved: nothing new about where the lines go; `display_list`'s `inside` (every operation inside
+the surface) and `paint_list`'s `pixels` hold as before (the gap lines go through `deco_ops` and
+`push_op` like every other line). Tested: `wave72_underline_spans_spaces` (one 40 px underline
+under "ab cd" in the console font; 32 px for two underlined elements with a plain space
+between), and the model's painter does the same (`model/check.py`).
+
+Restated (wording): `distribute`'s `ensures result ≡ specs.distribute cmin.now cmax.now
+cfix.now inner` and its `fills` clause now carry `cfix`; `display_list`'s `inside` is unchanged.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
