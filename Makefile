@@ -70,12 +70,37 @@ $(DISK):
 run: build/nucleus.elf $(INIT) $(DISK)
 	sh tests/qlock.sh $(QEMU) $(DEVICES) $(QARGS) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
 
+# The whole system by hand: the desktop (system/desktop) in a window, on a disk that already holds
+# the browser's fonts, with QEMU's user network. F1 terminal, F2 text browser, F3 editor, F4 files,
+# F5 graphical browser. Its disk (build/desktop-disk.img) is kept between runs; delete it to start
+# again. Needs only build/desktop.elf, so a prebuilt one works without the Rattle toolchain.
+# A window by default (QEMU's gtk display); SCREEN=vnc=:1 or SCREEN=none (serial console only) otherwise.
+build/desktop-disk.img: tools/mkdisk.py
+	mkdir -p build
+	python3 tools/mkdisk.py $@
+
+# The latest released build/desktop.elf, for running the system without the toolchain.
+PREBUILT_URL ?= https://github.com/agupta/rattle-os/releases/latest/download
+prebuilt:
+	mkdir -p build
+	curl -fL --retry 3 -o build/desktop.elf.part $(PREBUILT_URL)/desktop.elf
+	curl -fL --retry 3 -o build/desktop.elf.sha256 $(PREBUILT_URL)/desktop.elf.sha256
+	test "$$(sha256sum < build/desktop.elf.part | cut -d' ' -f1)" = "$$(cut -d' ' -f1 build/desktop.elf.sha256)"
+	mv build/desktop.elf.part build/desktop.elf
+
+desktop: build/nucleus.elf build/desktop.elf build/desktop-disk.img
+	sh tests/qlock.sh qemu-system-x86_64 -cpu max -m 256M -display $(if $(filter file,$(origin SCREEN)),gtk,$(SCREEN)) \
+	    -serial stdio -no-reboot -vga std $(QARGS) \
+	    -drive file=build/desktop-disk.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on \
+	    -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile= \
+	    -kernel build/nucleus.elf -initrd build/desktop.elf
+
 test: build/nucleus.elf $(TESTS:%=build/%.elf) build/image.elf
 	sh tests/all.sh
 
 clean:
 	rm -rf build
-.PHONY: run test clean
+.PHONY: run desktop prebuilt test clean
 
 # netd (system/netd) is built and verified on the Rattle host; tests/netd.py drives it with raw frames.
 build/netd.elf: $(shell find system/netd system/net -type f)
