@@ -2765,3 +2765,22 @@ From `image` on the display:
 - QMP `send-key` takes qcodes: `#` is `shift-3`; chords like `ctrl-tab`, `shift-ret`; a double
   click must be sent in one QMP session (two `qmp.py click` runs are > 500 ms apart).
 - An empty `<input>` has a 4-pixel-tall control area in render's geometry: click at its top.
+- **(wave 68) A struct invariant goal (`invariant_of-self-N`) is answered with a record**:
+  `record { bound = … }`, one field per invariant name; the invariant on entry is
+  `known.ranges.self-invariant.bound`.
+- **Facts from inside one branch of an `if`/`match` are under `way.`** (the name the `elim`
+  case binds), not `known.`: `elim known.match-x.branch [ | inl way ↦ … way.call.ensures… ]`.
+  A fact before the branch (e.g. `age`'s `ensures`) is reached the same way when the call is
+  inside it.
+- **`open` is a reserved word in AnTT**: a spec parameter named `open` fails to parse; use
+  another name (`est`).
+- **Passing `_` for a record argument that a lemma updates** (`record s { … }`) infers wrong
+  components or none; write the record update in full in the proof and pass it explicitly, and
+  take the `Op …` proof first so the later implicit arguments come from it.
+- **Loop records for loops with no state to carry** (`while i < v.len()` searches) still need
+  an entry in `proofs/Invariants.antt`: `loop-i = λ now. ⊤; loop-i-measure = λ now. length
+  now.self.idle - now.i`.
+- **To prove a counter changes only under a condition** (`parks` changes → `reusable` held),
+  compute the condition once before the loop into a local (`keep`) and carry `(now.keep ≡ spec
+  …) × ((now.self.old.parks ≡ now.args.self.old.parks) ⊎ (now.keep ≡ true))` as the loop
+  invariant; give each other function touched on the way a `same` clause for the counter.

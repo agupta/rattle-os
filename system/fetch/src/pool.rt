@@ -66,6 +66,7 @@ pub struct Pool {
     opened: u32,
     reuses: u32,
     retries: u32,
+    parks: u32,
 }
 
 /// Whether a connection may go back to the pool after response `r` (`specs.reusable`).
@@ -98,6 +99,17 @@ pub fn may_retry(f: &Fetch, reused: bool, seen: bool, retried: bool) -> bool
     reused && !seen && !f.post && (f.verb == 0 || f.verb == 1 || f.verb == 3) && !retried
 }
 
+/// Whether a byte of a response has arrived on the fetch's connection, after event `ev`
+/// (`specs.saw`).
+pub fn saw(seen: bool, f: &Fetch, ev: &Event) -> bool
+    ensures { result ≡ specs.saw seen f.now ev.now }
+{
+    match ev {
+        Event::Out(Output::Data(j, b)) => seen || (f.phase == crate::RECEIVING && *j == f.slot && b.len() > 0),
+        _ => seen,
+    }
+}
+
 /// The parser a fetch's connection starts with (the machine's `parser_start`).
 fn mirror_start(f: &Fetch) -> ResponseParser {
     ResponseParser::with_mode(f.modern, f.modern && f.verb == 1)
@@ -120,6 +132,7 @@ impl Pool {
             opened: 0,
             reuses: 0,
             retries: 0,
+            parks: 0,
         }
     }
 
@@ -150,6 +163,11 @@ impl Pool {
         (self.opened, self.reuses, self.retries)
     }
 
+    /// (wave 68) Connections kept for reuse after a response, so far.
+    pub fn kept(&self) -> u32 {
+        self.parks
+    }
+
     /// The idle connection in slot `j`, if any.
     fn idle_at(&self, j: usize) -> Option<usize> {
         let mut i = 0;
@@ -175,7 +193,13 @@ impl Pool {
     }
 
     /// Shuts the idle connection at index `i` and forgets it.
-    fn drop_idle(&mut self, i: usize, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+    fn drop_idle(&mut self, i: usize, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+        ensures same {
+            (self.new.parks ≡ self.old.parks) × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried)
+            × (self.new.fetch ≡ self.old.fetch) × (self.new.mirror ≡ self.old.mirror) × (self.new.uses ≡ self.old.uses)
+            × (self.new.seen ≡ self.old.seen) × (self.new.reused ≡ self.old.reused)
+        }
+    {
         if i < self.idle.len() {
             let gone = self.idle.remove(i);
             let mut outs = stack.step(Input::Shutdown(gone.slot), frames);
@@ -185,7 +209,13 @@ impl Pool {
 
     /// A tick for the idle connections: each grows older, and those idle for `IDLE_TICKS` are
     /// shut.
-    fn age(&mut self, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+    fn age(&mut self, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+        ensures same {
+            (self.new.parks ≡ self.old.parks) × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried)
+            × (self.new.fetch ≡ self.old.fetch) × (self.new.mirror ≡ self.old.mirror) × (self.new.uses ≡ self.old.uses)
+            × (self.new.seen ≡ self.old.seen) × (self.new.reused ≡ self.old.reused)
+        }
+    {
         let old = mem::replace(&mut self.idle, Vec::new());
         for c in old {
             if c.ticks >= IDLE_TICKS - 1 {
@@ -206,7 +236,28 @@ impl Pool {
     /// One event, as for `Fetch::step` (the caller gives every output in `told` back as an
     /// `Event::Out`, in order). Events about an idle connection are the pool's; the others go to
     /// the fetch.
-    pub fn step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status {
+    pub fn step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        // (wave 68) Reuse only if `reusable` held: a connection is kept for another fetch (`parks`
+        // counts them, `kept`) only on a step that returned a response r, for which `reusable` held
+        // of the fetch, the pool's own parser of the bytes after the request, r, the requests the
+        // connection carried, and the number of idle connections then.
+        ensures kept {
+            self.new.parks ≢ self.old.parks
+            → (r : _) × (result ≡ types.Done r) × (n : ℕ)
+              × (specs.reusable self.new.fetch self.new.mirror r self.new.uses n ≡ true)
+        }
+        // Retry only if `may_retry` held: a fetch is tried again (`retries`) only if it failed on
+        // a reused connection before any byte of a response (`saw`), is idempotent with no body,
+        // and was not tried again already ...
+        ensures retry {
+            self.new.retries ≢ self.old.retries
+            → (self.old.retried ≡ false) × (self.new.retried ≡ true)
+              × (specs.may_retry (specs.settled (specs.react self.old.fetch ev)) self.old.reused
+                    (specs.saw self.old.seen self.old.fetch ev) self.old.retried ≡ true)
+        }
+        // ... and at most once: once tried again, never again (until `begin`).
+        ensures once { self.old.retried ≡ true → (self.new.retried ≡ true) × (self.new.retries ≡ self.old.retries) }
+    {
         match &ev {
             Event::Out(Output::Data(j, _)) => match self.idle_at(*j) {
                 Some(i) => {
@@ -227,13 +278,11 @@ impl Pool {
         }
         let before = self.fetch.phase;
         let slot = self.fetch.slot;
+        self.seen = saw(self.seen, &self.fetch, &ev);
         if before == crate::RECEIVING {
             match &ev {
                 Event::Out(Output::Data(j, b)) => {
                     if *j == slot {
-                        if b.len() > 0 {
-                            self.seen = true;
-                        }
                         self.mirror.feed(b.as_slice());
                     }
                 }
@@ -244,11 +293,61 @@ impl Pool {
         self.after(stack, ins, st, before, frames, told)
     }
 
+    /// The inputs of a step that ended the fetch with response `r`: the `Shutdown` of the fetch's
+    /// connection is withheld, and the connection kept (`parks`), only if `reusable` holds.
+    fn done_step(&mut self, stack: &mut Stack, ins: Vec<Input>, r: &HttpResponse, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+        ensures kept {
+            self.new.parks ≢ self.old.parks
+            → specs.reusable self.old.fetch self.old.mirror r.now self.old.uses (length self.old.idle) ≡ true
+        }
+        ensures same {
+            (self.new.fetch ≡ self.old.fetch) × (self.new.mirror ≡ self.old.mirror) × (self.new.uses ≡ self.old.uses)
+            × (self.new.retries ≡ self.old.retries) × (self.new.retried ≡ self.old.retried)
+        }
+    {
+        let keep = reusable(&self.fetch, &self.mirror, r, self.uses, self.idle.len());
+        let slot = self.fetch.slot;
+        for i in ins {
+            match i {
+                Input::Shutdown(k) => {
+                    if keep && k == slot && self.idle.len() < MAX_IDLE {
+                        let host = wire::bytes::copy(self.fetch.host.as_slice());
+                        self.idle.push(Idle { host, port: self.fetch.port, slot: k, uses: self.uses, ticks: 0 });
+                        self.parks = self.parks.wrapping_add(1);
+                    } else {
+                        Pool::give(stack, Input::Shutdown(k), frames, told);
+                    }
+                }
+                other => Pool::give(stack, other, frames, told),
+            }
+        }
+    }
+
     /// What the machine decided: the inputs given to the stack (or served by the pool), then the
     /// one retry.
-    fn after(&mut self, stack: &mut Stack, ins: Vec<Input>, st: Status, before: u8, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status {
-        let keep = match &st {
-            Status::Done(r) => reusable(&self.fetch, &self.mirror, r, self.uses, self.idle.len()),
+    fn after(&mut self, stack: &mut Stack, ins: Vec<Input>, st: Status, before: u8, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        ensures kept {
+            self.new.parks ≢ self.old.parks
+            → (r : _) × (result ≡ types.Done r) × (st ≡ types.Done r)
+              × (specs.reusable self.old.fetch self.old.mirror r self.old.uses (length self.old.idle) ≡ true)
+              × (self.new.fetch ≡ self.old.fetch) × (self.new.mirror ≡ self.old.mirror) × (self.new.uses ≡ self.old.uses)
+        }
+        ensures retry {
+            self.new.retries ≢ self.old.retries
+            → (self.old.retried ≡ false) × (self.new.retried ≡ true)
+              × (specs.may_retry self.old.fetch self.old.reused self.old.seen self.old.retried ≡ true)
+        }
+        ensures once { self.old.retried ≡ true → (self.new.retried ≡ true) × (self.new.retries ≡ self.old.retries) }
+    {
+        match &st {
+            Status::Done(r) => {
+                self.done_step(stack, ins, r, frames, told);
+                return st;
+            }
+            _ => {}
+        }
+        let retry = match &st {
+            Status::Failed(_) => may_retry(&self.fetch, self.reused, self.seen, self.retried),
             _ => false,
         };
         let mut adopt: Option<usize> = None;
@@ -264,14 +363,6 @@ impl Pool {
                             self.reused = false;
                             Pool::give(stack, Input::Connect(a, p), frames, told);
                         }
-                    }
-                }
-                Input::Shutdown(k) => {
-                    if keep && k == self.fetch.slot && self.idle.len() < MAX_IDLE {
-                        let host = wire::bytes::copy(self.fetch.host.as_slice());
-                        self.idle.push(Idle { host, port: self.fetch.port, slot: k, uses: self.uses, ticks: 0 });
-                    } else {
-                        Pool::give(stack, Input::Shutdown(k), frames, told);
                     }
                 }
                 other => Pool::give(stack, other, frames, told),
@@ -308,7 +399,7 @@ impl Pool {
         }
         match &st {
             Status::Failed(_) => {
-                if may_retry(&self.fetch, self.reused, self.seen, self.retried) {
+                if retry {
                     match mem::replace(&mut self.again, None) {
                         Some(f) => {
                             self.mirror = mirror_start(&f);

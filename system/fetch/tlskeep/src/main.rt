@@ -1,0 +1,512 @@
+#![targets("x86_64-linux")]
+
+//! Wave 68: persistent `https:` connections on the nucleus. `fetch::spool::SecurePool` runs modern
+//! `Secure` fetches one after another over `stack::Stack`, as 10.0.2.15 behind QEMU's user
+//! networking, against the TLS servers that `tests/keep.py` runs at 10.0.2.2:8453
+//! (keep.https.test, whose certificate's notAfter is 2030-01-01 12:30:00 UTC) and 10.0.2.2:8454
+//! (age.https.test). The servers count handshakes; the demo prints, for each fetch, the status,
+//! the body's length and FNV-1a hash (or the error), and the pool's counts so far: connections
+//! opened, sessions reused, fetches tried again, sessions kept.
+//!
+//! The time each fetch is given is fixed here (2030-01-01, from 12:00:00 UTC), so that the rules
+//! on a session's age and on the certificate's notAfter are tested by setting it. The trust anchor
+//! is fetched over plain HTTP from 10.0.2.2:8093/root.der (a test arrangement); the randomness
+//! comes from `/random`.
+//!
+//! The threads and the writes to `/net` are as in `fetch`'s demo (`system/fetch/demo`).
+
+use chan::{channel, Receiver, Sender};
+use fetch::spool::SecurePool;
+use fetch::{Error, Event, Params, Secure, Status};
+use net::Identity;
+use stack::{Config, Input, Output, Stack};
+use std::fs::File;
+use std::fs::logged::Logged;
+use std::io;
+use std::os::linux;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wire::HttpError;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const RESOLVER: [u8; 4] = [10, 0, 2, 3];
+const DNS_PORT: u16 = 40053;
+const TICK_MS: u64 = 200;
+
+/// What the threads send the main one.
+#[derive(Drop)]
+enum Feed {
+    Frame(Vec<u8>),
+    Tick,
+}
+
+// ---- The writes to /net
+
+/// Writes each non-empty frame to `net` with one `write`, in order. False after an error.
+fn send_frames(net: u32, frames: &[Vec<u8>]) -> bool
+    always io { specs.Own (specs.Sending net frames.now io.old) io.log }
+    ensures io { specs.SentFrames net frames.now io.old io.new result }
+{
+    let mut i = 0;
+    while i < frames.len() {
+        let frame: &[u8] = &frames[i];
+        if frame.len() > 0 {
+            match io::write(net, frame) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One input to the stack (a frame or the timer); the frames it emits are written to `net`, and
+/// what it tells is appended to `told`. The result is false if a write failed.
+fn turn(st: &mut Stack, net: u32, input: Input, told: &mut Vec<Output>) -> bool
+    always io { specs.Own (specs.Turning net st.old.cfg input io.old) io.log }
+    ensures io {
+        (frames : _) × specs.Emitted st.old.cfg input st.new.cache [] frames
+        × specs.SentFrames net frames io.old io.new result
+    }
+{
+    let mut out = Vec::new();
+    let mut outs = st.step(input, &mut out);
+    told.append(&mut outs);
+    send_frames(net, &out)
+}
+
+/// One event to the pool; the stack is stepped on the inputs it gives it, the frames those steps
+/// emit are written to `net`, and what they tell is appended to `told`. The second result is false
+/// if a write failed.
+fn pool_turn(p: &mut SecurePool, st: &mut Stack, net: u32, ev: Event, told: &mut Vec<Output>) -> (Status, bool)
+    always io { ⊤ }
+{
+    let mut out = Vec::new();
+    let status = p.step(st, ev, &mut out, told);
+    let ok = send_frames(net, &out);
+    (status, ok)
+}
+
+// ---- The two feeding threads
+
+/// Reads frames from `net` and sends each to the main thread, until the main thread is gone.
+fn reader(net: File, sender: Sender<Feed>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut net = net;
+    loop {
+        let mut buffer = [0u8; 2048];
+        match Logged::read(&mut net, &mut buffer) {
+            Ok(count) => {
+                if count > 0 && count <= 2048 {
+                    if sender.send(Feed::Frame(buffer.split_at(count).0.to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _rest = sender.close();
+}
+
+/// Sends a tick about every `TICK_MS` milliseconds, until the main thread is gone. It waits with
+/// `park_timeout`, which may return early: the main thread checks the clock.
+fn ticker(sender: Sender<Feed>) {
+    loop {
+        thread::park_timeout(Duration::from_millis(TICK_MS));
+        if sender.send(Feed::Tick).is_err() {
+            break;
+        }
+    }
+    let _rest = sender.close();
+}
+
+// ---- Printing
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 { b'0' + d } else if d < 16 { b'a' + (d - 10) } else { b'?' }
+}
+
+/// One decimal digit, unless it is a leading zero.
+#[total]
+fn push_digit(line: &mut Vec<u8>, d: usize, started: &mut bool) {
+    if d != 0 || *started {
+        line.push(b'0' + (d % 10) as u8);
+        *started = true;
+    }
+}
+
+/// `n` in decimal, at most 9999999.
+#[total]
+fn push_decimal(line: &mut Vec<u8>, n: usize) {
+    let n = if n > 9_999_999 { 9_999_999 } else { n };
+    let mut started = false;
+    push_digit(line, n / 1_000_000 % 10, &mut started);
+    push_digit(line, n / 100_000 % 10, &mut started);
+    push_digit(line, n / 10_000 % 10, &mut started);
+    push_digit(line, n / 1_000 % 10, &mut started);
+    push_digit(line, n / 100 % 10, &mut started);
+    push_digit(line, n / 10 % 10, &mut started);
+    line.push(b'0' + (n % 10) as u8);
+}
+
+#[total]
+fn push_hex32(line: &mut Vec<u8>, n: u32) {
+    for k in 0..8u32 {
+        line.push(hex_digit(((n >> (28 - 4 * k)) % 16) as u8));
+    }
+}
+
+/// FNV-1a, 32 bits.
+#[total]
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+#[total]
+fn error_name(e: Error) -> &'static [u8] {
+    match e {
+        Error::BadUrl => b"BadUrl",
+        Error::Https => b"Https",
+        Error::BadName => b"BadName",
+        Error::NoAddress => b"NoAddress",
+        Error::DnsTimeout => b"DnsTimeout",
+        Error::NoSlot => b"NoSlot",
+        Error::Refused => b"Refused",
+        Error::Reset => b"Reset",
+        Error::Http(h) => match h {
+            HttpError::Malformed => b"Http(Malformed)",
+            HttpError::TooLarge => b"Http(TooLarge)",
+            HttpError::Truncated => b"Http(Truncated)",
+            HttpError::Unsupported => b"Http(Unsupported)",
+        },
+        Error::BodyTooLarge => b"BodyTooLarge",
+        Error::TooManyRedirects => b"TooManyRedirects",
+        Error::Timeout => b"Timeout",
+        Error::TlsFailed(_) => b"TlsFailed",
+        Error::BadEncoding => b"BadEncoding",
+        Error::PostRedirect => b"PostRedirect",
+    }
+}
+
+// ---- A fetch
+
+/// Runs the pool's fetch to its end. Every output of the stack goes to the pool as an event, in
+/// the order the stack told it. The second result is false if a write to `/net` failed.
+fn run(p: &mut SecurePool, st: &mut Stack, net: u32, feeds: &Receiver<Feed>) -> (Status, bool)
+    always io { ⊤ }
+{
+    let mut queue: Vec<Output> = Vec::new();
+    let mut ok = true;
+    let (first, wrote) = pool_turn(p, st, net, Event::Start, &mut queue);
+    ok = ok && wrote;
+    match first {
+        Status::Pending => {}
+        other => return (other, ok),
+    }
+    let mut last = Instant::now();
+    loop {
+        let ev = if queue.len() > 0 {
+            Event::Out(queue.remove(0))
+        } else {
+            match feeds.recv() {
+                Some(Feed::Frame(frame)) => {
+                    let wrote = turn(st, net, Input::Frame(frame), &mut queue);
+                    ok = ok && wrote;
+                    continue;
+                }
+                Some(Feed::Tick) => {
+                    if last.elapsed() < Duration::from_millis(TICK_MS * 3 / 4) {
+                        continue;
+                    }
+                    last = Instant::now();
+                    let wrote = turn(st, net, Input::Timer, &mut queue);
+                    ok = ok && wrote;
+                    Event::Tick
+                }
+                None => return (Status::Over, ok),
+            }
+        };
+        let (status, wrote) = pool_turn(p, st, net, ev, &mut queue);
+        ok = ok && wrote;
+        match status {
+            Status::Pending => {}
+            other => return (other, ok),
+        }
+    }
+}
+
+/// Lets the stack and the pool take every frame and tick for about `ms` milliseconds, with no
+/// fetch under way (idle connections may be closed by the server meanwhile).
+fn idle(p: &mut SecurePool, st: &mut Stack, net: u32, feeds: &Receiver<Feed>, ms: u64)
+    always io { ⊤ }
+{
+    let start = Instant::now();
+    let mut queue: Vec<Output> = Vec::new();
+    while start.elapsed() < Duration::from_millis(ms) {
+        if queue.len() > 0 {
+            let ev = Event::Out(queue.remove(0));
+            let _ = pool_turn(p, st, net, ev, &mut queue);
+            continue;
+        }
+        match feeds.recv() {
+            Some(Feed::Frame(frame)) => {
+                let _ = turn(st, net, Input::Frame(frame), &mut queue);
+            }
+            Some(Feed::Tick) => {
+                let _ = turn(st, net, Input::Timer, &mut queue);
+            }
+            None => return,
+        }
+    }
+}
+
+/// The error's name; with the alert for `TlsFailed`.
+#[total]
+fn push_error(line: &mut Vec<u8>, e: Error) {
+    match e {
+        Error::TlsFailed(a) => {
+            line.extend_from_bytes(b"TlsFailed(");
+            push_decimal(line, a as usize);
+            line.push(b')');
+        }
+        other => line.extend_from_bytes(error_name(other)),
+    }
+}
+
+/// Runs fetch `s` (with `again`, its copy for the one retry) in the pool and prints a line about
+/// it; the body of a response.
+fn report(p: &mut SecurePool, st: &mut Stack, net: u32, feeds: &Receiver<Feed>, name: &[u8], s: Secure, again: Option<Secure>) -> Option<Vec<u8>>
+    always io { ⊤ }
+{
+    p.begin(s, again);
+    let mut line = Vec::new();
+    line.extend_from_bytes(b"tlskeep: ");
+    line.extend_from_bytes(name);
+    line.extend_from_bytes(b": ");
+    let (status, ok) = run(p, st, net, feeds);
+    let mut body = None;
+    match status {
+        Status::Done(r) => {
+            line.extend_from_bytes(b"status ");
+            push_decimal(&mut line, r.status as usize);
+            line.extend_from_bytes(b", ");
+            push_decimal(&mut line, r.body.len());
+            line.extend_from_bytes(b" bytes, fnv1a ");
+            push_hex32(&mut line, fnv1a(&r.body));
+            body = Some(r.body);
+        }
+        Status::Failed(e) => {
+            line.extend_from_bytes(b"failed ");
+            push_error(&mut line, e);
+        }
+        Status::Pending => line.extend_from_bytes(b"pending"),
+        Status::Over => line.extend_from_bytes(b"no more input"),
+    }
+    if !ok {
+        line.extend_from_bytes(b", a write failed");
+    }
+    let (opened, reused, retried, kept) = p.counts();
+    line.extend_from_bytes(b"; opened ");
+    push_decimal(&mut line, opened as usize);
+    line.extend_from_bytes(b", reused ");
+    push_decimal(&mut line, reused as usize);
+    line.extend_from_bytes(b", retried ");
+    push_decimal(&mut line, retried as usize);
+    line.extend_from_bytes(b", kept ");
+    push_decimal(&mut line, kept as usize);
+    line.extend_from_bytes(b"\n");
+    say(&line);
+    body
+}
+
+/// A copy of the anchors.
+fn copy_anchors(anchors: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut v = Vec::new();
+    for a in anchors {
+        v.push(wire::bytes::copy(a.as_slice()));
+    }
+    v
+}
+
+/// Twelve 32-byte values from `/random` (`random`): enough for six TLS connections.
+fn entropy(random: u32) -> Vec<[u8; 32]>
+    always io { ⊤ }
+{
+    let mut v = Vec::new();
+    for _ in 0..12usize {
+        let mut bytes = [0u8; 32];
+        match io::read(random, &mut bytes) {
+            Ok(32) => v.push(bytes),
+            _ => {}
+        }
+    }
+    v
+}
+
+/// A modern fetch of `url` at the time `now` (YYYYMMDDHHMMSS), trusting `anchors`.
+fn get(url: &[u8], params: Params, anchors: &[Vec<u8>], now: u64, random: u32) -> Secure
+    always io { ⊤ }
+{
+    Secure::new(url, params, copy_anchors(anchors), now, entropy(random)).modern()
+}
+
+// ---- Start
+
+/// Opens a device file of the nucleus, for reading and also for writing if `write`.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut mac = [0u8; 6];
+    let mac_file = match open(b"/net.mac\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"tlskeep: no /net.mac\n");
+            return 1;
+        }
+    };
+    match io::read(mac_file, &mut mac) {
+        Ok(6) => {}
+        _ => {
+            say(b"tlskeep: /net.mac is not 6 bytes\n");
+            return 1;
+        }
+    }
+    let net = match open(b"/net\0", true) {
+        Some(file) => file,
+        None => {
+            say(b"tlskeep: no /net\n");
+            return 1;
+        }
+    };
+    let random = match open(b"/random\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"tlskeep: no /random\n");
+            return 1;
+        }
+    };
+    let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.subsec_nanos(),
+        Err(_) => 1,
+    };
+    let cfg = Config { me: Identity { mac, ip: [10, 0, 2, 15] }, gateway: GATEWAY, netmask: [255, 255, 255, 0] };
+    let mut st = Stack::new(cfg, seed);
+    let params = Params {
+        resolver: RESOLVER,
+        dns_port: DNS_PORT,
+        cap: 1 << 20,
+        // 120 s of 200 ms ticks; a DNS query is asked again after 1 s, 5 times in all.
+        deadline: 600,
+        retry: 5,
+        tries: 5,
+        seed: (seed % 65536) as u16,
+    };
+
+    let frames = match File::open("/net") {
+        Ok(file) => file,
+        Err(_) => {
+            say(b"tlskeep: /net can't be opened for reading\n");
+            return 1;
+        }
+    };
+    let (sender, feeds) = channel::<Feed>(64);
+    let ticks = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        reader(frames, sender)
+    });
+    thread::spawn_detached(move || ticker(ticks));
+    say(b"tlskeep: 10.0.2.15 up\n");
+
+    // 2030-01-01 12:00:00 UTC and later times of that day.
+    let t0: u64 = 20300101120000;
+    let none: Vec<Vec<u8>> = Vec::new();
+    let mut p = SecurePool::new(get(b"http://10.0.2.2:8093/", params, none.as_slice(), t0, random), None);
+    let mut anchors: Vec<Vec<u8>> = Vec::new();
+    match report(&mut p, &mut st, net, &feeds, b"root", get(b"http://10.0.2.2:8093/root.der", params, none.as_slice(), t0, random), None) {
+        Some(der) => anchors.push(der),
+        None => {
+            say(b"tlskeep: no root\n");
+            let _rest = feeds.close();
+            return 1;
+        }
+    }
+    let a = anchors.as_slice();
+    // Three requests on one session.
+    report(&mut p, &mut st, net, &feeds, b"t1", get(b"https://keep.https.test:8453/t1", params, a, t0, random), None);
+    report(&mut p, &mut st, net, &feeds, b"t2", get(b"https://keep.https.test:8453/t2", params, a, t0, random), None);
+    report(&mut p, &mut st, net, &feeds, b"t3", get(b"https://keep.https.test:8453/t3", params, a, t0 + 100, random), None);
+    // The server sends data on the kept session before any request: the pool drops the session.
+    report(&mut p, &mut st, net, &feeds, b"stray", get(b"https://keep.https.test:8453/stray", params, a, t0 + 100, random), None);
+    idle(&mut p, &mut st, net, &feeds, 1500);
+    report(&mut p, &mut st, net, &feeds, b"after-stray", get(b"https://keep.https.test:8453/after-stray", params, a, t0 + 100, random), None);
+    // A second response right after the first, in the session: answered, not kept.
+    report(&mut p, &mut st, net, &feeds, b"surplus", get(b"https://keep.https.test:8453/surplus", params, a, t0 + 100, random), None);
+    report(&mut p, &mut st, net, &feeds, b"after-surplus", get(b"https://keep.https.test:8453/after-surplus", params, a, t0 + 100, random), None);
+    // close_notify on the kept session: dropped, the next fetch makes a new one.
+    report(&mut p, &mut st, net, &feeds, b"notify", get(b"https://keep.https.test:8453/notify", params, a, t0 + 100, random), None);
+    idle(&mut p, &mut st, net, &feeds, 1500);
+    report(&mut p, &mut st, net, &feeds, b"after-notify", get(b"https://keep.https.test:8453/after-notify", params, a, t0 + 100, random), None);
+    // A body that ends with close_notify: answered, not kept.
+    report(&mut p, &mut st, net, &feeds, b"closebody", get(b"https://keep.https.test:8453/closebody", params, a, t0 + 100, random), None);
+    report(&mut p, &mut st, net, &feeds, b"after-closebody", get(b"https://keep.https.test:8453/after-closebody", params, a, t0 + 100, random), None);
+    // Ten minutes later: the session is young enough and its certificate still valid.
+    report(&mut p, &mut st, net, &feeds, b"later", get(b"https://keep.https.test:8453/later", params, a, t0 + 1000, random), None);
+    // At 12:40, after the certificate's notAfter (12:30): the session is not used (its chain is
+    // checked again), and a new handshake refuses the certificate.
+    report(&mut p, &mut st, net, &feeds, b"expired", get(b"https://keep.https.test:8453/expired", params, a, t0 + 4000, random), None);
+    // The stack has 8 slots, and a connection this side closed stays in TIME-WAIT for 60 s: wait
+    // for those of keep.https.test to end.
+    idle(&mut p, &mut st, net, &feeds, 62000);
+    // Another server: two hours later, the session is too old.
+    report(&mut p, &mut st, net, &feeds, b"a1", get(b"https://age.https.test:8454/a1", params, a, t0, random), None);
+    report(&mut p, &mut st, net, &feeds, b"a2", get(b"https://age.https.test:8454/a2", params, a, t0 + 100, random), None);
+    report(&mut p, &mut st, net, &feeds, b"a3", get(b"https://age.https.test:8454/a3", params, a, t0 + 20000, random), None);
+    // The server closes the session at the next request: the GET is tried again, once.
+    report(&mut p, &mut st, net, &feeds, b"drop-next", get(b"https://age.https.test:8454/drop-next", params, a, t0 + 20000, random), None);
+    report(&mut p, &mut st, net, &feeds, b"retry", get(b"https://age.https.test:8454/retry", params, a, t0 + 20000, random),
+        Some(get(b"https://age.https.test:8454/retry", params, a, t0 + 20000, random)));
+    say(b"tlskeep: done\n");
+    let _rest = feeds.close();
+    0
+}

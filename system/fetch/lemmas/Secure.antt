@@ -27,12 +27,17 @@ from Rattle.net.specs.Lemmas.Shapes use bool-cases
 from Rattle.fetch.specs.Machine use holds, react, react_fail, prepare, settled, OPENING, RECEIVING, OVER
 from Rattle.fetch.specs.Props use conn, Got, HoldsUrl, data_for, IsUp, IsDataOn, Keeps, StatusOk, Decoded, parse_from
 from Rattle.fetch.specs.Secure use
-    is_tls, Anchored, Authed, LiveAhead, BoundAhead, Bound, UrlHost, SecureDone, dispatch, Kept, KeptC, Same,
-    OpOn, Op, OpFail, DoneOk, LoopOk, Ready, OneRel
+    is_tls, Anchored, AnchoredP, Authed, LiveAhead, BoundAhead, Bound, UrlHost, SecureDone, SecureDoneP, SessionAnchored,
+    dispatch, Kept, KeptC, Same, OpOn, Op, OpFail, DoneOk, LoopOk, Ready, OneRel, Counted, Uncounted, rlen, capped, sat_add
+from Rattle.fetch.specs.Lemmas.Attribution use stays-opening, quiet-opening, opening-not-done, empty-app
+from std.List use foldl-append
+from Rattle.wire.specs.Response use step
+from Rattle.net.specs.Respond use same
+from Rattle.trust.specs.Trust use Authenticated
 from Rattle.fetch.specs.Lemmas.Machine use
     got-step, got-answer, machine-url, machine-tls, machine-status, machine-opens, conn-stable, held-same,
     opens-opening, to-receiving, done-from, done-keeps, fail-tls, fail-status, fail-url, fail-shape,
-    fail-not-done, machine-answer, got-open
+    fail-not-done, machine-answer, got-open, machine-fed, react-modern
 
 -- ---- Small facts
 
@@ -133,39 +138,107 @@ fail-same f a k c = elim (fail-shape f a) [
 ]
 
 pub bound-idle : (s : Core) (A B : List ℕ) → BoundAhead s A → s.live ≡ false → BoundAhead s B
-bound-idle s A B b l = (λ x. absurd (grind_qf only (l, x)), b.1, b.2, b.3, b.4)
+bound-idle s A B b l = (λ x. absurd (grind_qf only (l, x)), b.1, b.2, b.3, b.4, b.5)
+
+pub pending-done : (s : Core) → DoneOk s Pending
+pending-done s r d tt = absurd (grind_qf only (d))
+
+-- A list of length 0 is empty.
+pub length-nil : (l : List ℕ) → length l ≡ 0 → l ≡ []
+length-nil [] e = refl
+length-nil (x ∷ xs) e = absurd (grind_qf only (e))
+
+-- The sessions a step keeps still check against the anchors, which it keeps.
+pub kept-anchored : (s t : Core) → SessionAnchored s → Kept s.session t.session → t.anchors ≡ s.anchors → SessionAnchored t
+kept-anchored s t sa kp ta c tc = elim s.session as (λ o. s.session ≡ o → parse_all t.anchors ≡ Some c.trust.anchors) [
+  | None ↦ λ e.
+      let k0 : t.session ≡ None = subst (λ x. Kept x t.session) e kp in
+      absurd (grind_qf only (k0, tc))
+  | Some x ↦ λ e.
+      let k1 = kept-some s.session t.session x e kp in
+      let dc : k1.0 ≡ c = some-inj k1.0 c (sym k1.1 ∙ tc) in
+      ap parse_all ta ∙ sa x e ∙ ap Some (sym k1.2.2) ∙ ap (λ z. Some z.trust.anchors) dc
+] refl
 
 -- ---- One step of the machine keeps `Bound`
 
 -- After the step, the fetch still holds the live slot: the session stays live.
-pub keep-live : (s t : Core) (A : List ℕ) (g : Fetch) (st res : Status) → BoundAhead s A → OpOn s g st t res
+pub keep-live : (s t : Core) (A : List ℕ) (g : Fetch) (st res : Status) (X : Type 0) → BoundAhead s A → OpOn s g st t res X
     → s.live ≡ true → conn g ≡ Some s.fetch.slot → t.live ≡ true
-keep-live s t A g st res b o sl cg =
+keep-live s t A g st res X b o sl cg =
     let la = b.0 sl in
     let e : s.slot ≡ s.fetch.slot = conn-slot s.fetch s.slot la.3 in
     let h : holds t.fetch s.slot ≡ true = conn-holds t.fetch s.slot (ap conn o.0 ∙ cg ∙ ap Some (sym e)) in
     grind_qf only (o.3, sl, h)
 
+-- Small facts about lengths and saturating counts.
+pub len-app : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+len-app [] b = grind_qf
+len-app (x ∷ xs) b = grind_qf only (len-app xs b)
+
+pub sat-capped : (a b : ℕ) → sat_add (capped a) b ≡ capped (a + b)
+sat-capped a b = grind_qf
+
+pub capped-zero : capped 0 ≡ 0
+capped-zero = grind_qf
+
+-- `got` and `mirror` after a step of the live session that kept its connection.
+pub counted-got : (s t : Core) (ev : Event) (D : List ℕ) → s.live ≡ true → Counted s ev t → s.got ≡ capped (length D)
+    → t.got ≡ capped (length (D ++ data_for s.slot ev))
+counted-got s t ev D sl fd g =
+    let g0 : t.got ≡ sat_add s.got (length (data_for s.slot ev)) =
+        subst (λ x. t.got ≡ cond x (sat_add s.got (length (data_for s.slot ev))) s.got) sl fd.0 in
+    g0 ∙ ap (λ x. sat_add x (length (data_for s.slot ev))) g ∙ sat-capped (length D) (length (data_for s.slot ev))
+      ∙ ap capped (sym (len-app D (data_for s.slot ev)))
+
+pub counted-mirror : (s t : Core) (ev : Event) → s.live ≡ true → Counted s ev t → t.mirror ≡ feed s.mirror (data_for s.slot ev)
+counted-mirror s t ev sl fd = subst (λ x. t.mirror ≡ cond x (feed s.mirror (data_for s.slot ev)) s.mirror) sl fd.1
+
 -- The live session stays as `LiveAhead` says, the event's bytes moving from `ahead` to the parser.
 pub op-live : (s t : Core) (ev : Event) (A A' : List ℕ) (res : Status)
-    → BoundAhead s A → (s.live ≡ true → A ≡ data_for s.slot ev ++ A') → Op s ev t res
+    → BoundAhead s A → Ready s ev A A' → Op s ev t res
     → t.live ≡ true → LiveAhead t A'
-op-live s t ev A A' res b ra o tl =
+op-live s t ev A A' res b rdy o tl =
+    let ra = rdy.0 in
     let sl : s.live ≡ true = grind_qf only (o.3, tl) in
     let h : holds t.fetch s.slot ≡ true = grind_qf only (o.3, tl, sl) in
     let la = b.0 sl in
     let ct : conn (react s.fetch ev) ≡ Some s.slot = sym (ap conn o.0) ∙ holds-conn t.fetch s.slot h in
     let hs = held-same s.fetch ev s.slot la.3 ct in
-    let gst = got-step s.fetch ev la.6 s.slot la.3 la.8 ct in
+    let gst = got-step s.fetch ev la.7 s.slot la.3 la.10 ct in
     let kc = kept-some s.session t.session la.0 la.1 o.2 in
-    let rd : kc.0.received ≡ (la.6 ++ data_for s.slot ev) ++ A' =
-        kc.2.0 ∙ la.7 ∙ ap (λ x. la.6 ++ x) (ra sl) ∙ sym (append_assoc la.6 (data_for s.slot ev) A') in
+    let rd : kc.0.received ≡ (la.6 ++ (la.7 ++ data_for s.slot ev)) ++ A' =
+        kc.2.0 ∙ la.9 ∙ ap (λ x. (la.6 ++ la.7) ++ x) (ra sl) ∙ sym (append_assoc (la.6 ++ la.7) (data_for s.slot ev) A')
+          ∙ ap (λ x. x ++ A') (append_assoc la.6 la.7 (data_for s.slot ev)) in
+    let csl : conn s.fetch ≡ Some s.fetch.slot = la.3 ∙ ap Some (conn-slot s.fetch s.slot la.3) in
+    let quiet-of : s.fetch.phase ≡ OPENING → la.7 ++ data_for s.slot ev ≡ [] =
+        λ sop. empty-app la.7 (data_for s.slot ev) (la.11 sop) (rdy.5 sl sop) in
     (kc.0, kc.1,
      (ap parse_all o.4.1 ∙ la.2.0 ∙ ap Some (sym kc.2.2), kc.2.3 ∙ la.2.1 ∙ sym o.4.2),
      ap conn o.0 ∙ ct ∙ ap Some (sym o.4.0),
      ap (λ f. f.transport) o.0 ∙ hs.0 ∙ la.4,
      kc.2.1 ∙ la.5 ∙ sym hs.1 ∙ sym (ap (λ f. f.host) o.0),
-     la.6 ++ data_for s.slot ev, rd, subst (λ f. Got f (la.6 ++ data_for s.slot ev)) (sym o.0) gst)
+     la.6, la.7 ++ data_for s.slot ev, la.8 ∙ sym o.4.3, rd, subst (λ f. Got f (la.7 ++ data_for s.slot ev)) (sym o.0) gst,
+     λ op.
+        let rop : (react s.fetch ev).phase ≡ OPENING = sym (ap (λ f. f.phase) o.0) ∙ op in
+        quiet-of (stays-opening s.fetch ev s.slot la.3 ct rop),
+     λ rc.
+        let gr : (react s.fetch ev).phase ≡ RECEIVING = sym (ap (λ f. f.phase) o.0) ∙ rc in
+        elim (to-receiving s.fetch ev gr) [
+          | inl srec ↦
+              let e : t.sent ≡ s.sent = grind_qf only (o.5.2, srec) in
+              e ∙ la.12 srec ∙ sym o.4.3
+          | inr u ↦
+              let e : t.sent ≡ rlen t.session = grind_qf only (o.5.2, u.0, rc) in
+              let az : A' ≡ [] = rdy.4 u.1 (tls-is s.fetch la.4) csl in
+              let rl : kc.0.received ≡ la.6 =
+                  rd ∙ ap (λ x. (la.6 ++ x) ++ A') (quiet-of u.0) ∙ ap (λ y. (la.6 ++ []) ++ y) az
+                    ∙ append-nil (la.6 ++ []) ∙ append-nil la.6 in
+              e ∙ ap rlen kc.1 ∙ ap length rl ∙ la.8 ∙ sym o.4.3
+        ],
+     counted-got s t ev la.7 sl o.5 la.13,
+     counted-mirror s t ev sl o.5 ∙ ap (λ p. feed p (data_for s.slot ev)) la.14
+       ∙ sym (machine-fed s.fetch ev s.slot la.3 ct) ∙ sym (ap (λ f. f.parser) o.0))
 
 -- A fetch phase RECEIVING after the step was reached on the same connection, of the same
 -- transport.
@@ -192,7 +265,7 @@ op-recv s t ev A A' res b rd o tt tr =
       | inl r ↦ b.1 st r
       | inr u ↦ rd.1 u.1 (tls-is s.fetch st) rh.0
     ] in
-    (keep-live s t A (react s.fetch ev) (react s.fetch ev).status res b o la.0 rh.1, authed-kept s t la.1 o.2)
+    (keep-live s t A (react s.fetch ev) (react s.fetch ev).status res (Counted s ev t) b o la.0 rh.1, authed-kept s t la.1 o.2)
 
 -- An `https:` fetch that holds a connection after the step without a live session is opening
 -- it, and its parser has read nothing.
@@ -216,7 +289,7 @@ op-idle s t ev A A' res b rd o tt tl k ck =
           let e0 : k0 ≡ s.fetch.slot = conn-slot s.fetch k0 cs in
           let csl : conn s.fetch ≡ Some s.fetch.slot = cs ∙ ap Some e0 in
           elim (bool-cases s.live) [
-            | inl sl ↦ absurd (grind_qf only (tl, keep-live s t A (react s.fetch ev) (react s.fetch ev).status res b o sl (cg0 ∙ ap Some e0)))
+            | inl sl ↦ absurd (grind_qf only (tl, keep-live s t A (react s.fetch ev) (react s.fetch ev).status res (Counted s ev t) b o sl (cg0 ∙ ap Some e0)))
             | inr sl ↦
                 let bi = b.2 st sl k0 cs in
                 let nd : data_for s.fetch.slot ev ≡ [] = rd.3 sl (tls-is s.fetch st) csl in
@@ -239,8 +312,9 @@ op-done s t ev A A' res b rd o r d tt =
       | inr dn ↦ rd.2 dn (tls-is s.fetch st) cs
     ] in
     let la = b.0 la0.0 in
-    let ga = got-answer s.fetch ev la.6 s.slot r la.3 la.8 gd in
-    let gm = (rw la.3 at la.8).1 in
+    let ga = got-answer s.fetch ev la.7 s.slot r la.3 la.10 gd in
+    let gm = (rw la.3 at la.10).1 in
+    let gp : s.fetch.parser ≡ feed (start_with s.fetch.parser.strict s.fetch.parser.head_only) la.7 = (rw la.3 at la.10).0 in
     let kc = kept-some s.session t.session la.0 la.1 o.2 in
     let au : Authenticated kc.0.trust.anchors kc.0.trust.now kc.0.client = authed-at t kc.0 (authed-kept s t la0.1 o.2) kc.1 in
     let uh : UrlHost (react s.fetch ev) = urlhost-keeps s.fetch (react s.fetch ev) (holds-urlhost s.fetch s.fetch.slot b.3 cs st) kp in
@@ -248,23 +322,36 @@ op-done s t ev A A' res b rd o r d tt =
      (ap parse_all o.4.1 ∙ la.2.0 ∙ ap Some (sym kc.2.2), kc.2.3 ∙ la.2.1 ∙ sym o.4.2),
      kc.2.1 ∙ la.5 ∙ sym kp.1 ∙ sym (ap (λ f. f.host) o.0),
      subst (λ f. UrlHost f) (sym o.0) uh,
-     la.6 ++ data_for s.slot ev, A',
-     kc.2.0 ∙ la.7 ∙ ap (λ x. la.6 ++ x) (rd.0 la0.0) ∙ sym (append_assoc la.6 (data_for s.slot ev) A'),
+     la.6, la.7 ++ data_for s.slot ev, A', la.8 ∙ sym o.4.3,
+     kc.2.0 ∙ la.9 ∙ ap (λ x. (la.6 ++ la.7) ++ x) (rd.0 la0.0) ∙ sym (append_assoc (la.6 ++ la.7) (data_for s.slot ev) A')
+       ∙ ap (λ x. x ++ A') (append_assoc la.6 la.7 (data_for s.slot ev)),
      s.fetch.parser.strict, s.fetch.parser.head_only,
      (λ m. gm (sym kp.4 ∙ sym (ap (λ f. f.modern) o.0) ∙ m)),
-     subst (λ p. Decoded (finish (feed (start_with s.fetch.parser.strict s.fetch.parser.head_only) (la.6 ++ data_for s.slot ev))) r p.cap)
-       (sym (ap (λ f. f.params) o.0 ∙ kp.3)) ga)
+     subst (λ p. Decoded (finish (feed (start_with s.fetch.parser.strict s.fetch.parser.head_only) (la.7 ++ data_for s.slot ev))) r p.cap)
+       (sym (ap (λ f. f.params) o.0 ∙ kp.3)) ga,
+     λ m.
+        let sm : s.fetch.modern ≡ true = sym kp.4 ∙ sym (ap (λ f. f.modern) o.0) ∙ m in
+        elim (conn-phase s.fetch s.slot la.3) [
+          | inl op ↦ absurd (opening-not-done s.fetch ev s.slot r sm op la.3 (subst (λ x. Got s.fetch x) (la.11 op) la.10) gd)
+          | inr rcv ↦
+              let e : t.sent ≡ s.sent = grind_qf only (o.5.2, rcv) in
+              e ∙ la.12 rcv ∙ sym o.4.3
+        ],
+     counted-got s t ev la.7 la0.0 o.5 la.13,
+     counted-mirror s t ev la0.0 o.5 ∙ ap (λ p. feed p (data_for s.slot ev)) (la.14 ∙ gp)
+       ∙ sym (foldl-append step (start_with s.fetch.parser.strict s.fetch.parser.head_only) la.7 (data_for s.slot ev)))
 
 -- One step of the machine keeps `BoundAhead` (with the event's bytes moved from `ahead`), a live
 -- session means the fetch is under way, and a response is as `SecureDone` says.
 pub op-ok : (s t : Core) (ev : Event) (A A' : List ℕ) (res : Status)
     → BoundAhead s A → Ready s ev A A' → Op s ev t res → LoopOk t A' res
 op-ok s t ev A A' res b rd o =
-    ((λ tl. op-live s t ev A A' res b rd.0 o tl,
+    ((λ tl. op-live s t ev A A' res b rd o tl,
       λ tt tr. op-recv s t ev A A' res b rd o tt tr,
       λ tt tl k ck. op-idle s t ev A A' res b rd o tt tl k ck,
       subst (λ f. HoldsUrl f) (sym o.0) (machine-url s.fetch ev b.3),
-      ap (λ f. f.tls) o.0 ∙ machine-tls s.fetch ev ∙ b.4),
+      ap (λ f. f.tls) o.0 ∙ machine-tls s.fetch ev ∙ b.4,
+      kept-anchored s t b.5 o.2 o.4.1),
      λ tl. o.1 ∙ pending-of s.fetch ev s.slot (sym (ap (λ f. holds f s.slot) o.0) ∙ grind_qf only (o.3, tl)),
      op-done s t ev A A' res b rd o)
 
@@ -293,7 +380,7 @@ fail-ok s t a A A' res b o =
         let st : s.fetch.transport ≡ Tls = sym (ap (λ f. f.transport) tf) ∙ tt in
         let sr : s.fetch.phase ≡ RECEIVING = sym (ap (λ f. f.phase) tf) ∙ tr in
         let la = b.1 st sr in
-        (keep-live s t A (react_fail s.fetch a) (react_fail s.fetch a).status res b o la.0
+        (keep-live s t A (react_fail s.fetch a) (react_fail s.fetch a).status res (Uncounted s t) b o la.0
             (ap conn (fail-same s.fetch a t.fetch.slot (sym (ap conn o.0) ∙ ct)) ∙ recv-conn s.fetch sr),
          authed-kept s t la.1 o.2),
       λ tt tl k ck.
@@ -303,14 +390,15 @@ fail-ok s t a A A' res b o =
         elim (bool-cases s.live) [
           | inl sl ↦
               let e0 : k ≡ s.fetch.slot = conn-slot s.fetch k cs in
-              absurd (grind_qf only (tl, keep-live s t A (react_fail s.fetch a) (react_fail s.fetch a).status res b o sl
+              absurd (grind_qf only (tl, keep-live s t A (react_fail s.fetch a) (react_fail s.fetch a).status res (Uncounted s t) b o sl
                   (ap conn (fail-same s.fetch a k (sym (ap conn o.0) ∙ ck)) ∙ cs ∙ ap Some e0)))
           | inr sl ↦
               let bi = b.2 st sl k cs in
               (ap (λ f. f.phase) tf ∙ bi.0, subst (λ f. Got f []) (sym tf) bi.1)
         ],
       subst (λ f. HoldsUrl f) (sym o.0) (fail-url s.fetch a b.3),
-      ap (λ f. f.tls) o.0 ∙ fail-tls s.fetch a ∙ b.4),
+      ap (λ f. f.tls) o.0 ∙ fail-tls s.fetch a ∙ b.4,
+      kept-anchored s t b.5 o.2 o.4.1),
      λ tl. o.1 ∙ fail-pending s.fetch a s.slot (sym (ap (λ f. holds f s.slot) o.0) ∙ (live-of tl).1),
      λ r d tt. absurd (fail-not-done s.fetch a r (sym o.1 ∙ d)))
 
@@ -349,20 +437,27 @@ ready-raw s ev b dz =
         sym (append-nil (data_for s.slot ev) ∙ dispatch-data s.fetch s.live ev dz (tls-is s.fetch la.4) s.slot la.3),
      λ u tl ck. absurd (dispatch-up s.fetch s.live ev dz tl ck u),
      λ u tl ck. absurd (dispatch-dataon s.fetch s.live ev dz tl ck u),
-     λ sl tl ck. dispatch-data s.fetch s.live ev dz tl s.fetch.slot ck)
+     λ sl tl ck. dispatch-data s.fetch s.live ev dz tl s.fetch.slot ck,
+     λ u tl ck. absurd (dispatch-up s.fetch s.live ev dz tl ck u),
+     λ sl op. let la = b.0 sl in dispatch-data s.fetch s.live ev dz (tls-is s.fetch la.4) s.slot la.3)
 
-pub ready-data : (s : Core) (d A : List ℕ) → s.live ≡ true → Authed s → Ready s (Out (Data s.slot d)) (d ++ A) A
-ready-data s d A sl au =
+pub ready-data : (s : Core) (d A : List ℕ) → s.live ≡ true → Authed s → s.fetch.phase ≡ RECEIVING
+    → Ready s (Out (Data s.slot d)) (d ++ A) A
+ready-data s d A sl au rc =
     (λ x. let e : data_for s.slot (Out (Data s.slot d)) ≡ d = grind_qf in ap (λ y. y ++ A) (sym e),
      λ u. absurd u,
      λ u tl ck. (sl, au),
-     λ x. absurd (grind_qf only (x, sl)))
+     λ x. absurd (grind_qf only (x, sl)),
+     λ u. absurd u,
+     λ x op. absurd (grind_qf only (op, rc)))
 
-pub ready-up : (s : Core) (A : List ℕ) → s.live ≡ true → Authed s → Ready s (Out (Told s.slot Established)) A A
-ready-up s A sl au = (λ x. refl, λ u tl ck. (sl, au), λ u. absurd u, λ x. absurd (grind_qf only (x, sl)))
+pub ready-up : (s : Core) → s.live ≡ true → Authed s → Ready s (Out (Told s.slot Established)) [] []
+ready-up s sl au = (λ x. refl, λ u tl ck. (sl, au), λ u. absurd u, λ x. absurd (grind_qf only (x, sl)), λ u tl ck. refl,
+    λ x op. grind_qf)
 
 pub ready-close : (s : Core) (A : List ℕ) → s.live ≡ true → Ready s (Out (Told s.slot CloseWait)) A A
-ready-close s A sl = (λ x. refl, λ u. absurd (grind_qf only (u)), λ u. absurd u, λ x. absurd (grind_qf only (x, sl)))
+ready-close s A sl = (λ x. refl, λ u. absurd (grind_qf only (u)), λ u. absurd u, λ x. absurd (grind_qf only (x, sl)),
+    λ u. absurd (grind_qf only (u)), λ x op. grind_qf)
 
 -- ---- What each part of a step keeps
 
@@ -376,11 +471,13 @@ fail-bound s t a res b o = let k = fail-ok s t a [] [] res b o in (k.0, k.2)
 pub one-ok : (s t : Core) (e : TlsEvent) (rest : List TlsEvent) (acc res : Status)
     → LoopOk s (app_data (e ∷ rest)) acc → s.live ≡ true → OneRel s e t res → LoopOk t (app_data rest) res
 one-ok s t Connected rest acc res k sl r = elim r [
-  | inl x ↦ op-ok s t (Out (Told s.slot Established)) (app_data rest) (app_data rest) res k.0 (ready-up s (app_data rest) sl x.0) x.1
+  | inl x ↦
+      let lk : LoopOk (record s { up = true }) (app_data rest) Pending = (k.0, λ _. refl, pending-done (record s { up = true })) in
+      rw x.2 (subst (λ z. LoopOk z (app_data rest) Pending) (sym x.1) lk)
   | inr x ↦ fail-ok s t 80 (app_data rest) (app_data rest) res k.0 x
 ]
 one-ok s t (TData d) rest acc res k sl r = elim r [
-  | inl x ↦ op-ok s t (Out (Data s.slot d)) (d ++ app_data rest) (app_data rest) res k.0 (ready-data s d (app_data rest) sl x.0) x.1
+  | inl x ↦ op-ok s t (Out (Data s.slot d)) (d ++ app_data rest) (app_data rest) res k.0 (ready-data s d (app_data rest) sl x.0 x.1) x.2
   | inr x ↦ fail-ok s t 80 (d ++ app_data rest) (app_data rest) res k.0 x
 ]
 one-ok s t PeerClosed rest acc res k sl r = elim r [
@@ -407,8 +504,6 @@ dispatch-zero f l (Out (Data j b)) n e a1 a2 a3 a4 = grind_qf only (e, a1, a3)
 dispatch-zero f l (Out (Told j st)) n e a1 a2 a3 a4 = grind_qf only (e, a2, a3, a4)
 dispatch-zero f l (Out (Udp a b c d)) n e a1 a2 a3 a4 = refl
 
-pub pending-done : (s : Core) → DoneOk s Pending
-pending-done s r d tt = absurd (grind_qf only (d))
 
 -- ---- Starting and stepping the session
 
@@ -416,48 +511,102 @@ pending-done s r d tt = absurd (grind_qf only (d))
 pub open-ok : (s t : Core) (x : Connection) → Bound s → s.live ≡ false → s.fetch.transport ≡ Tls
     → conn s.fetch ≡ Some s.fetch.slot
     → t.fetch ≡ s.fetch → t.session ≡ Some x → t.live ≡ true → t.slot ≡ s.fetch.slot → t.anchors ≡ s.anchors
-    → t.now ≡ s.now
+    → t.now ≡ s.now → t.pre ≡ 0 → t.got ≡ 0 → t.mirror ≡ start_with s.fetch.parser.strict s.fetch.parser.head_only
     → parse_all s.anchors ≡ Some x.trust.anchors → x.trust.now ≡ s.now → x.client.name ≡ s.fetch.host → x.received ≡ []
     → Bound t
-open-ok s t x b sl st cs tf ts tl tsl ta tn pa xn xh xr =
+open-ok s t x b sl st cs tf ts tl tsl ta tn tp tg tm pa xn xh xr =
     let bi = b.2 st sl s.fetch.slot cs in
+    let gp : s.fetch.parser ≡ start_with s.fetch.parser.strict s.fetch.parser.head_only = (rw cs at bi.1).0 in
     ((λ l. (x, ts, (ap parse_all ta ∙ pa, xn ∙ sym tn),
             ap conn tf ∙ cs ∙ ap Some (sym tsl),
             ap (λ f. f.transport) tf ∙ st,
             xh ∙ sym (ap (λ f. f.host) tf),
-            [], xr, subst (λ f. Got f []) (sym tf) bi.1)),
+            [], [], sym tp, xr, subst (λ f. Got f []) (sym tf) bi.1,
+            λ _. refl,
+            λ tr. absurd (grind_qf only (tr, ap (λ f. f.phase) tf, bi.0)),
+            tg ∙ sym capped-zero,
+            tm ∙ sym gp ∙ sym (ap (λ f. f.parser) tf))),
      λ tt tr. absurd (grind_qf only (tr, ap (λ f. f.phase) tf, bi.0)),
      λ tt l. absurd (grind_qf only (tl, l)),
      subst (λ f. HoldsUrl f) (sym tf) b.3,
-     ap (λ f. f.tls) tf ∙ b.4)
+     ap (λ f. f.tls) tf ∙ b.4,
+     λ c tc. ap parse_all ta ∙ pa ∙ ap (λ z. Some z.trust.anchors) (some-inj x c (sym ts ∙ tc)))
+
+-- (wave 68) Byte equality (`net`'s `same`) is equality.
+pub same-equal : (a b : List ℕ) → same a b ≡ true → a ≡ b
+same-equal [] [] e = refl
+same-equal [] (_ ∷ _) e = absurd (grind_qf only (e))
+same-equal (_ ∷ _) [] e = absurd (grind_qf only (e))
+same-equal (x ∷ a) (y ∷ b) e =
+    let r : same a b ≡ true = grind_qf only (e) in
+    let h : x ≡ y = grind_qf only (e) in
+    rw (h, same-equal a b r) refl
+
+-- (wave 68) An idle session taken up by a fetch waiting for its TLS connection (`adopt`): as
+-- `open-ok`, the session's application data so far (`x.received`) being the prefix P, and the
+-- session authenticated (its chain checked again under the fetch's anchors at its time).
+pub adopt-ok : (s t : Core) (x : Connection) → Bound s → s.live ≡ false → s.fetch.transport ≡ Tls
+    → conn s.fetch ≡ Some s.fetch.slot
+    → t.fetch ≡ s.fetch → t.session ≡ Some x → t.live ≡ true → t.slot ≡ s.fetch.slot → t.anchors ≡ s.anchors
+    → t.now ≡ s.now → t.pre ≡ length x.received → t.got ≡ 0
+    → t.mirror ≡ start_with s.fetch.parser.strict s.fetch.parser.head_only
+    → parse_all s.anchors ≡ Some x.trust.anchors → x.trust.now ≡ s.now → x.client.name ≡ s.fetch.host
+    → Authenticated x.trust.anchors x.trust.now x.client
+    → Bound t × Authed t
+adopt-ok s t x b sl st cs tf ts tl tsl ta tn tp tg tm pa xn xh au =
+    let bi = b.2 st sl s.fetch.slot cs in
+    let gp : s.fetch.parser ≡ start_with s.fetch.parser.strict s.fetch.parser.head_only = (rw cs at bi.1).0 in
+    let rx : x.received ≡ (x.received ++ []) ++ [] = sym (append-nil (x.received ++ []) ∙ append-nil x.received) in
+    (((λ l. (x, ts, (ap parse_all ta ∙ pa, xn ∙ sym tn),
+            ap conn tf ∙ cs ∙ ap Some (sym tsl),
+            ap (λ f. f.transport) tf ∙ st,
+            xh ∙ sym (ap (λ f. f.host) tf),
+            x.received, [], sym tp, rx, subst (λ f. Got f []) (sym tf) bi.1,
+            λ _. refl,
+            λ tr. absurd (grind_qf only (tr, ap (λ f. f.phase) tf, bi.0)),
+            tg ∙ sym capped-zero,
+            tm ∙ sym gp ∙ sym (ap (λ f. f.parser) tf))),
+      λ tt tr. absurd (grind_qf only (tr, ap (λ f. f.phase) tf, bi.0)),
+      λ tt l. absurd (grind_qf only (tl, l)),
+      subst (λ f. HoldsUrl f) (sym tf) b.3,
+      ap (λ f. f.tls) tf ∙ b.4,
+      λ c tc. ap parse_all ta ∙ pa ∙ ap (λ z. Some z.trust.anchors) (some-inj x c (sym ts ∙ tc))),
+     (x, ts, au))
 
 -- The live session stepped on the server's bytes, reporting application data A.
 pub tls-in-ok : (s t : Core) (x y : Connection) (A : List ℕ) → Bound s → s.live ≡ true → s.session ≡ Some x
     → t.fetch ≡ s.fetch → t.session ≡ Some y → t.live ≡ s.live → t.slot ≡ s.slot → t.anchors ≡ s.anchors → t.now ≡ s.now
+    → t.pre ≡ s.pre → t.got ≡ s.got → t.mirror ≡ s.mirror → t.sent ≡ s.sent
     → y.trust.anchors ≡ x.trust.anchors → y.trust.now ≡ x.trust.now
     → (y.client.verified ≡ true → Authenticated y.trust.anchors y.trust.now y.client)
     → (x.client.verified ≡ true → y.client.verified ≡ true)
     → y.received ≡ x.received ++ A → y.client.name ≡ x.client.name
     → LoopOk t A Pending
-tls-in-ok s t x y A b sl sx tf ts tl tsl ta tn ya yn yv xv yr yh =
+tls-in-ok s t x y A b sl sx tf ts tl tsl ta tn tpre tgot tmir tsent ya yn yv xv yr yh =
     let la = b.0 sl in
     let e : la.0 ≡ x = some-inj la.0 x (sym la.1 ∙ sx) in
+    let pa : parse_all t.anchors ≡ Some y.trust.anchors =
+        ap parse_all ta ∙ la.2.0 ∙ ap (λ z. Some z.trust.anchors) e ∙ ap Some (sym ya) in
     (((λ l. (y, ts,
-            (ap parse_all ta ∙ la.2.0 ∙ ap (λ z. Some z.trust.anchors) e ∙ ap Some (sym ya),
-             yn ∙ sym (ap (λ z. z.trust.now) e) ∙ la.2.1 ∙ sym tn),
+            (pa, yn ∙ sym (ap (λ z. z.trust.now) e) ∙ la.2.1 ∙ sym tn),
             ap conn tf ∙ la.3 ∙ ap Some (sym tsl),
             ap (λ f. f.transport) tf ∙ la.4,
             yh ∙ sym (ap (λ z. z.client.name) e) ∙ la.5 ∙ sym (ap (λ f. f.host) tf),
-            la.6,
-            yr ∙ ap (λ z. z ++ A) (sym (ap (λ z. z.received) e) ∙ la.7 ∙ append-nil la.6),
-            subst (λ f. Got f la.6) (sym tf) la.8)),
+            la.6, la.7, la.8 ∙ sym tpre,
+            yr ∙ ap (λ z. z ++ A) (sym (ap (λ z. z.received) e) ∙ la.9 ∙ append-nil (la.6 ++ la.7)),
+            subst (λ f. Got f la.7) (sym tf) la.10,
+            λ op. la.11 (sym (ap (λ f. f.phase) tf) ∙ op),
+            λ rc. tsent ∙ la.12 (sym (ap (λ f. f.phase) tf) ∙ rc) ∙ sym tpre,
+            tgot ∙ la.13,
+            tmir ∙ la.14 ∙ sym (ap (λ f. f.parser) tf))),
       λ tt tr.
         let sa = b.1 (sym (ap (λ f. f.transport) tf) ∙ tt) (sym (ap (λ f. f.phase) tf) ∙ tr) in
         let ax = authed-at s x sa.1 sx in
         (tl ∙ sl, (y, ts, yv (xv (auth-verified x.trust.anchors x.trust.now x.client ax)))),
       λ tt l. absurd (grind_qf only (l, tl, sl)),
       subst (λ f. HoldsUrl f) (sym tf) b.3,
-      ap (λ f. f.tls) tf ∙ b.4),
+      ap (λ f. f.tls) tf ∙ b.4,
+      λ c tc. pa ∙ ap (λ z. Some z.trust.anchors) (some-inj y c (sym ts ∙ tc))),
      λ l. refl,
      pending-done t)
 
@@ -474,3 +623,54 @@ pub secure-done-old : (s : Core) (r : HttpResponse) (d : SecureDone s r) → s.f
 secure-done-old s r d m =
     let mo = d.11 m in
     rw (mo.0, mo.1) at d.12
+
+-- Wave 68: the old wording of the padlock theorem is the case P = []: for a fetch on a session of
+-- its own (`s.pre ≡ 0`, every `Secure`'s), `SecureDoneP` is `SecureDone` word for word.
+pub secure-done-fresh : (s : Core) (r : HttpResponse) → s.pre ≡ 0 → SecureDoneP s r → SecureDone s r
+secure-done-fresh s r z d =
+    let pn : d.6 ≡ [] = length-nil d.6 (d.9 ∙ z) in
+    let rc : d.0.received ≡ d.7 ++ d.8 = subst (λ p. d.0.received ≡ p ++ d.7 ++ d.8) pn d.10 in
+    (d.0, d.1, d.2, d.3, d.4, d.5, d.7, d.8, rc, d.11, d.12, d.13, d.14)
+
+-- `DoneOk` for a core whose session is its own gives the wave-66 statement.
+pub done-ok-fresh : (s : Core) (res : Status) → s.pre ≡ 0 → DoneOk s res
+    → (r : HttpResponse) → res ≡ Done r → s.fetch.transport ≡ Tls → SecureDone s r
+done-ok-fresh s res z d r e t = secure-done-fresh s r z (d r e t)
+
+-- (wave 68) `up`: the machine told the connection is established, after the session's events of
+-- one input, with nothing ahead.
+pub up-ok : (s t : Core) (res : Status) → Bound s → s.live ≡ true → Authed s → Op s (Out (Told s.slot Established)) t res
+    → Bound t × DoneOk t res
+up-ok s t res b sl au o = let k = op-ok s t (Out (Told s.slot Established)) [] [] res b (ready-up s sl au) o in (k.0, k.2)
+
+-- (wave 68) `adopt` whole: the session taken up (`adopt-ok`), then the machine told the
+-- connection is established, with nothing ahead (`op-ok`, `ready-up`).
+pub adopt-op : (s t u : Core) (x : Connection) (res : Status) → Op t (Out (Told t.slot Established)) u res
+    → Bound s → s.live ≡ false → s.fetch.transport ≡ Tls
+    → conn s.fetch ≡ Some s.fetch.slot
+    → t.fetch ≡ s.fetch → t.session ≡ Some x → t.live ≡ true → t.slot ≡ s.fetch.slot → t.anchors ≡ s.anchors
+    → t.now ≡ s.now → t.pre ≡ length x.received → t.got ≡ 0
+    → t.mirror ≡ start_with s.fetch.parser.strict s.fetch.parser.head_only
+    → parse_all s.anchors ≡ Some x.trust.anchors → x.trust.now ≡ s.now → x.client.name ≡ s.fetch.host
+    → Authenticated x.trust.anchors x.trust.now x.client
+    → Bound u × DoneOk u res
+adopt-op s t u x res o b sl st cs tf ts tl tsl ta tn tp tg tm pa xn xh au =
+    let ab = adopt-ok s t x b sl st cs tf ts tl tsl ta tn tp tg tm pa xn xh au in
+    let k = op-ok t u (Out (Told t.slot Established)) [] [] res ab.0 (ready-up t tl ab.1) o in
+    (k.0, k.2)
+
+-- (wave 68) With no live session, the session slot may change as `Kept` says (`close_held`'s
+-- close_notify): `Bound` and what `DoneOk` says of a response are kept.
+pub kept-ok : (s : Core) (o : Option Connection) (res : Status) → Bound s → DoneOk s res → s.live ≡ false
+    → Kept s.session o → Bound (record s { session = o }) × DoneOk (record s { session = o }) res
+kept-ok s o res b dn sl kp =
+    ((λ l. absurd (grind_qf only (l, sl)),
+      λ tt tr. absurd (grind_qf only (sl, (b.1 tt tr).0)),
+      b.2, b.3, b.4,
+      kept-anchored s (record s { session = o }) b.5 kp refl),
+     λ r e tt.
+        let d = dn r e tt in
+        let k = kept-some s.session o d.0 d.1 kp in
+        (k.0, k.1, k.2.4 d.2,
+         (d.3.0 ∙ ap Some (sym k.2.2), k.2.3 ∙ d.3.1),
+         k.2.1 ∙ d.4, d.5, d.6, d.7, d.8, d.9, k.2.0 ∙ d.10, d.11, d.12, d.13, d.14, d.15, d.16, d.17))

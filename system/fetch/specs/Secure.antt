@@ -28,6 +28,18 @@ from Rattle.wire.specs.Response use start_with, feed, finish
 
 -- ---- Pieces
 
+-- (wave 68) How many bytes of application data the session in an option has reported.
+abbrev pub rlen : Option Connection → ℕ
+rlen None = 0
+rlen (Some c) = length c.received
+
+-- (wave 68) Counts saturate at 2^64 - 1, as the code's `saturating_add` does.
+abbrev pub capped : ℕ → ℕ
+capped n = min n 18446744073709551615
+
+abbrev pub sat_add : ℕ → ℕ → ℕ
+sat_add a b = min (a + b) 18446744073709551615
+
 abbrev pub is_tls : Fetch → Bool
 is_tls f = elim f.transport [ | Plain ↦ false | Tls ↦ true ]
 
@@ -40,14 +52,39 @@ Anchored s c = (parse_all s.anchors ≡ Some c.trust.anchors) × (c.trust.now �
 abbrev pub Authed : Core → Type 0
 Authed s = (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
 
+-- Wave 68: a session may carry several fetches one after another (`spool::SecurePool`). Its
+-- verifier's anchors are those given to this fetch, parsed, and its validation time
+-- (`c.trust.now`) is this fetch's time: a session taken over from an earlier fetch has had its
+-- server's chain checked again, under this fetch's anchors at this fetch's time (`adopt`, with
+-- `trust`'s `Connection::recheck`), before the fetch writes anything on it. (The same statement as
+-- `Anchored`.)
+abbrev pub AnchoredP : Core → Connection → Type 0
+AnchoredP s c = (parse_all s.anchors ≡ Some c.trust.anchors) × (c.trust.now ≡ s.now)
+
 -- The live session: the fetch holds the TLS connection in slot `s.slot`; the session checks the
--- fetch's host under the anchors and time given; and the parser has read exactly what the session
--- reported (`received`) but the last `ahead` bytes.
+-- fetch's host under the anchors given (`AnchoredP`); and the session's application data
+-- (`received`) is P ++ D ++ ahead, where P is the first `s.pre` bytes (what the session had
+-- reported before this fetch took it over: empty for a session the fetch made itself), D is
+-- exactly what the fetch's parser has read, and `ahead` is reported but not yet given to the
+-- machine. Restated in wave 68: it was `c.received ≡ D ++ ahead` with `Anchored s c` (the case
+-- `s.pre ≡ 0`). Also (wave 68, the attribution of a response over the decrypted stream):
+-- - a fetch whose request is not written yet (OPENING) has read nothing on the session;
+-- - once it is written (RECEIVING), `s.sent` (the session's `received` length when the request
+--   was written, set by `op` in that step: `Counted`) is `s.pre`: when the request went out, the
+--   session had reported exactly P, nothing more;
+-- - `s.got` is the length of D (saturating), and `s.mirror` is the machine's parser itself.
 abbrev pub LiveAhead : Core → List ℕ → Type 0
 LiveAhead s ahead =
-    (c : Connection) × (s.session ≡ Some c) × Anchored s c × (conn s.fetch ≡ Some s.slot)
+    (c : Connection) × (s.session ≡ Some c) × AnchoredP s c × (conn s.fetch ≡ Some s.slot)
       × (s.fetch.transport ≡ Tls) × (c.client.name ≡ s.fetch.host)
-      × (D : List ℕ) × (c.received ≡ D ++ ahead) × Got s.fetch D
+      × (P : List ℕ) × (D : List ℕ) × (length P ≡ s.pre) × (c.received ≡ P ++ D ++ ahead) × Got s.fetch D
+      × (s.fetch.phase ≡ OPENING → D ≡ [])
+      × (s.fetch.phase ≡ RECEIVING → s.sent ≡ s.pre)
+      × (s.got ≡ capped (length D)) × (s.mirror ≡ s.fetch.parser)
+
+-- Wave 68: any session the core holds (live or not) checks against the anchors given.
+abbrev pub SessionAnchored : Core → Type 0
+SessionAnchored s = (c : Connection) → s.session ≡ Some c → parse_all s.anchors ≡ Some c.trust.anchors
 
 -- What `Secure` keeps between steps (`ahead` is [] between steps; inside a step, the application
 -- data the session has reported and the machine has not been given yet):
@@ -56,13 +93,14 @@ LiveAhead s ahead =
 --   session: no request goes out before the server is authenticated;
 -- - an `https:` fetch that holds a connection without a live session (before the TLS handshake
 --   starts) is opening it, and its parser has read nothing;
--- - the machine holds its URL (`HoldsUrl`) and may use TLS.
+-- - the machine holds its URL (`HoldsUrl`) and may use TLS;
+-- - (wave 68) any session held checks against the anchors given.
 abbrev pub BoundAhead : Core → List ℕ → Type 0
 BoundAhead s ahead =
     (s.live ≡ true → LiveAhead s ahead)
       × (s.fetch.transport ≡ Tls → s.fetch.phase ≡ RECEIVING → (s.live ≡ true) × Authed s)
       × (s.fetch.transport ≡ Tls → s.live ≡ false → (k : ℕ) → conn s.fetch ≡ Some k → (s.fetch.phase ≡ OPENING) × Got s.fetch [])
-      × HoldsUrl s.fetch × (s.fetch.tls ≡ true)
+      × HoldsUrl s.fetch × (s.fetch.tls ≡ true) × SessionAnchored s
 
 abbrev pub Bound : Core → Type 0
 Bound s = BoundAhead s []
@@ -84,6 +122,9 @@ UrlHost f = (u : Url) × (parse_url f.url ≡ Some u) × (u.https ≡ true) × (
 -- not, for HEAD or not), the old mode for a fetch not made `modern` (`ModeOk`), where it is
 -- `parse_http D` (lemma `secure-done-old`); and the body is decoded by `decode_all`
 -- (`DecodedFrom`).
+-- Kept word for word in wave 68 as the statement for a fetch on a session of its own; the general
+-- statement is `SecureDoneP` (lemma `secure-done-fresh`: `SecureDoneP s r` and `s.pre ≡ 0` give
+-- `SecureDone s r`).
 abbrev pub SecureDone : Core → HttpResponse → Type 0
 SecureDone s r =
     (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
@@ -91,6 +132,36 @@ SecureDone s r =
       × (D : List ℕ) × (E : List ℕ) × (c.received ≡ D ++ E)
       × (st : Bool) × (h : Bool) × ModeOk s.fetch.modern st h
       × Decoded (finish (feed (start_with st h) D)) r s.fetch.params.cap
+
+-- THE PADLOCK THEOREM, wave 68 wording, for a session that may have carried earlier fetches: as
+-- `SecureDone` (the server authenticated for the URL's host under this fetch's anchors at this
+-- fetch's time: for a session taken over, its chain was checked again at the take-over), but its
+-- application data is P ++ D ++ E with P its first `s.pre` bytes (reported before this fetch took
+-- the session over), r parsed from exactly D, and E reported after r was complete in the same
+-- step. The server name `c.client.name` is
+-- the name the session was made for (`trust`'s `made`, never changed: `name`) and is the
+-- fetch's host, byte for byte: a session is never used for another host, even one its
+-- certificate also covers (no connection coalescing).
+abbrev pub SecureDoneP : Core → HttpResponse → Type 0
+SecureDoneP s r =
+    (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
+      × AnchoredP s c × (c.client.name ≡ s.fetch.host) × UrlHost s.fetch
+      × (P : List ℕ) × (D : List ℕ) × (E : List ℕ) × (length P ≡ s.pre) × (c.received ≡ P ++ D ++ E)
+      × (st : Bool) × (h : Bool) × ModeOk s.fetch.modern st h
+      × Decoded (finish (feed (start_with st h) D)) r s.fetch.params.cap
+      × (s.fetch.modern ≡ true → s.sent ≡ s.pre)
+      × (s.got ≡ capped (length D)) × (s.mirror ≡ feed (start_with st h) D)
+
+-- The attribution theorem over the decrypted stream (wave 68) is the last three parts of
+-- `SecureDoneP`, with `Counted`: for a `modern` fetch, `s.sent` (the length of the session's
+-- application data at the moment `op` passed the machine's request to the session, which is the
+-- step that took the machine from OPENING to RECEIVING, the step `Sent` describes) is `length P`:
+-- the response r is parsed from exactly the application data that arrived after its request was
+-- written (D), and none arrived between the fetch taking the session over and the request
+-- (a modern fetch fails on such a byte; data in the same TLS input as the handshake's end, before
+-- the request could go out, makes it fail too: `one`, `up`). `s.got` (length D) and `s.mirror`
+-- (the parser after D, in r's mode) let the pool check that E is empty and that D held nothing
+-- after the response (`surplus` false) before it offers the session again.
 
 -- ---- How a step goes
 
@@ -112,13 +183,18 @@ dispatch f live _ = 0
 -- When an event may go to the machine inside `Secure`, with `ahead` going to `ahead'`: while the
 -- session is live, the event's bytes on its slot are the first of `ahead`; on a TLS connection,
 -- the news that it is established, and bytes on it, come only from a live and authenticated
--- session; and before the session starts, nothing is delivered on the connection.
+-- session; before the session starts, nothing is delivered on the connection; and (wave 68) the
+-- news that it is established (on which the machine writes its request) comes with no data
+-- reported and not yet given (`ahead'` empty), and no data reaches the parser before the request
+-- is written (`one` gives the session's data only in RECEIVING).
 abbrev pub Ready : Core → Event → List ℕ → List ℕ → Type 0
 Ready s ev ahead ahead' =
     (s.live ≡ true → ahead ≡ data_for s.slot ev ++ ahead')
       × (IsUp s.fetch ev → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → (s.live ≡ true) × Authed s)
       × (IsDataOn s.fetch ev → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → (s.live ≡ true) × Authed s)
       × (s.live ≡ false → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → data_for s.fetch.slot ev ≡ [])
+      × (IsUp s.fetch ev → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → ahead' ≡ [])
+      × (s.live ≡ true → s.fetch.phase ≡ OPENING → data_for s.slot ev ≡ [])
 
 -- What a call keeps of a session: the same application data, server name, anchors and time,
 -- and still authenticated if it was.
@@ -135,24 +211,38 @@ Kept (Some c) b = (d : Connection) × (b ≡ Some d) × KeptC c d
 
 -- The rest of the core is unchanged.
 abbrev pub Same : Core → Core → Type 0
-Same s t = (t.slot ≡ s.slot) × (t.anchors ≡ s.anchors) × (t.now ≡ s.now)
+Same s t = (t.slot ≡ s.slot) × (t.anchors ≡ s.anchors) × (t.now ≡ s.now) × (t.pre ≡ s.pre)
 
 -- One step of the machine inside `Secure`: on event ev (`react`), or on a TLS failure with alert
--- a (`react_fail`); the session kept; the live flag dropped once the machine leaves the slot.
-abbrev pub OpOn : Core → Fetch → Status → Core → Status → Type 0
-OpOn s g st t res =
+-- a (`react_fail`); the session kept; the live flag dropped once the machine leaves the slot;
+-- and X (wave 68: what the step does to `got`, `mirror` and `sent`).
+abbrev pub OpOn : Core → Fetch → Status → Core → Status → Type 0 → Type 0
+OpOn s g st t res X =
     (t.fetch ≡ settled g) × (res ≡ st) × Kept s.session t.session
-      × (t.live ≡ (s.live && holds t.fetch s.slot)) × Same s t
+      × (t.live ≡ (s.live && holds t.fetch s.slot)) × Same s t × X
+
+-- (wave 68) A step on event ev: while the session is live, the event's bytes on its slot are
+-- counted (`got`) and fed to `mirror`; and if the step takes the machine from OPENING to
+-- RECEIVING (the step that writes the request), `sent` becomes the length of the session's
+-- application data at that moment.
+abbrev pub Counted : Core → Event → Core → Type 0
+Counted s ev t =
+    (t.got ≡ cond s.live (sat_add s.got (length (data_for s.slot ev))) s.got)
+      × (t.mirror ≡ cond s.live (feed s.mirror (data_for s.slot ev)) s.mirror)
+      × (t.sent ≡ cond (eqb s.fetch.phase OPENING && eqb t.fetch.phase RECEIVING) (rlen t.session) s.sent)
+
+abbrev pub Uncounted : Core → Core → Type 0
+Uncounted s t = (t.got ≡ s.got) × (t.mirror ≡ s.mirror) × (t.sent ≡ s.sent)
 
 abbrev pub Op : Core → Event → Core → Status → Type 0
-Op s ev t res = OpOn s (react s.fetch ev) (react s.fetch ev).status t res
+Op s ev t res = OpOn s (react s.fetch ev) (react s.fetch ev).status t res (Counted s ev t)
 
 abbrev pub OpFail : Core → ℕ → Core → Status → Type 0
-OpFail s a t res = OpOn s (react_fail s.fetch a) (react_fail s.fetch a).status t res
+OpFail s a t res = OpOn s (react_fail s.fetch a) (react_fail s.fetch a).status t res (Uncounted s t)
 
 -- A status returned for an `https:` fetch that is a response is as `SecureDone` says.
 abbrev pub DoneOk : Core → Status → Type 0
-DoneOk s res = (r : HttpResponse) → res ≡ Done r → s.fetch.transport ≡ Tls → SecureDone s r
+DoneOk s res = (r : HttpResponse) → res ≡ Done r → s.fetch.transport ≡ Tls → SecureDoneP s r
 
 -- Inside a step on the session's bytes, while its events are given to the machine one by one:
 -- `ahead` is the data of the events not given yet, `acc` the status so far (Pending while the
@@ -162,10 +252,13 @@ LoopOk s ahead acc = BoundAhead s ahead × (s.live ≡ true → acc ≡ Pending)
 
 -- One event of the live session (`one`): handshake done, data and close_notify reach the
 -- machine (as the connection established, its bytes, its close) only from an authenticated
--- session, else the fetch fails; an alert is a failure.
+-- session, else the fetch fails; an alert is a failure. (Wave 68) The handshake's end is not
+-- given to the machine at once: it is noted (`up`), and `up` gives it once the rest of the
+-- session's events from the same input are taken (data among them fails the fetch: `one`'s
+-- check of `up`), so the request is written with no data reported and not yet read.
 abbrev pub OneRel : Core → TlsEvent → Core → Status → Type 0
-OneRel s Connected t res = (Authed s × Op s (Out (Told s.slot Established)) t res) ⊎ OpFail s 80 t res
-OneRel s (TData d) t res = (Authed s × Op s (Out (Data s.slot d)) t res) ⊎ OpFail s 80 t res
+OneRel s Connected t res = (Authed s × (t ≡ record s { up = true }) × (res ≡ Pending)) ⊎ OpFail s 80 t res
+OneRel s (TData d) t res = (Authed s × (s.fetch.phase ≡ RECEIVING) × Op s (Out (Data s.slot d)) t res) ⊎ OpFail s 80 t res
 OneRel s PeerClosed t res = (Authed s × Op s (Out (Told s.slot CloseWait)) t res) ⊎ OpFail s 80 t res
 OneRel s (PeerAlert a) t res = OpFail s a t res
 OneRel s (Failed a) t res = OpFail s a t res

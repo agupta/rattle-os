@@ -552,15 +552,122 @@ connection; POST not, `Http(Truncated)`), Transfer-Encoding with Content-Length
 (`Http(Malformed)`), `Connection: close`, an idle connection closed by the server). The
 attribution theorem covers each fetch the pool drives, as a trace of machine events.
 
-**Not done: TLS session reuse.** A `Secure` fetch still opens its own connection. The obstacle:
-`Secure`'s struct invariant (`Bound`/`LiveAhead`) and `SecureDone` say the session's received
-data is `D ++ E` with `D` the bytes this fetch's parser read since the session started, so a
-second fetch on the same session would need them restated with a prefix `P` (the earlier
-responses' bytes), the session moved out of one `Core` into the next one with the anchors and
-time kept equal, and the step functions (`op`, `feed`, `events`, and their lemmas in
-`lemmas/Secure.antt`) re-proved over the new invariant; the per-connection padlock theorem
-(same host, same validation result for every reuse) would follow from `Anchored` and the
-server-name clause carried across. This wave did not change `Secure`'s invariant.
+**TLS session reuse** was not done in wave 66 (the obstacle: `Bound`/`LiveAhead` and
+`SecureDone` said the session's data was `D ++ E` from its start). Wave 68 restates them with a
+prefix and does it: see below.
+
+**Only tested (wave 66), now proved (wave 68):** `Pool::step` has `ensures kept`, `retry` and
+`once` (below).
+
+### Wave 68: TLS sessions kept between fetches (`spool.rt`)
+
+**What nav should call.** Nothing changes for a caller that does not opt in: `Secure::new`,
+`Secure::step` and their clauses (`done` is still the wave-66 `SecureDone`) are as before.
+- **http** (modern fetches, connections kept): one `fetch::pool::Pool` per browser session.
+  `Pool::new(Fetch::new(url, params).modern(), Some(copy))` for the first fetch,
+  `Pool::begin(Fetch::new(url, params).modern(), Some(copy))` for each next one, and
+  `Pool::step(stack, ev, frames, told)` in place of `Fetch::step` (every output of the stack
+  given back as `Event::Out`, in order, as for `Fetch::step`). `copy` is a second
+  `Fetch::new(url, params).modern()` (or `None`: never retried). `Pool::counts()`,
+  `Pool::kept()`.
+- **https** (sessions kept): one `fetch::spool::SecurePool` per browser session.
+  `SecurePool::new(Secure::new(url, params, anchors, now, entropy).modern(), Some(copy))`, then
+  `SecurePool::begin(Secure::new(..).modern(), Some(copy))` for each next fetch, and
+  `SecurePool::step(stack, ev, frames, told)` in place of `Secure::step`. Each `Secure` gets the
+  session's anchors and the current time as today; `entropy` is used only if a new session is
+  made. `SecurePool::step`'s `done` is `specs.DoneOk` of its core, that is `SecureDoneP` for a
+  response to an `https:` URL (below), not `SecureDone`: nav's `bound.3` (`HoldsUrl`) is
+  unchanged, and where nav reads the padlock from `SecureDone` it reads the same parts from
+  `SecureDoneP` (authenticated, `Anchored`, name ≡ host, `UrlHost`, the response decoded from
+  `feed (start_with st h) D`), with the session's data `P ++ D ++ E` instead of `D ++ E`.
+  `SecurePool::is_over()`, `url()`, `counts() -> (opened, reused, retried, kept)`,
+  `is_reused()`, `idle_count()`. An `http:` fetch (or redirect) run in a `SecurePool` opens its
+  own connection, as in `Secure`; nav can keep a `Pool` beside it for plain http.
+
+**How it works.** The pool holds the fetch's `Core` with the invariant `Bound`, as `Secure`
+does, and steps it with `Secure::step`'s own function. In pool mode (`keep`) the core does not
+give the stack a TLS fetch's `Connect` (it notes it: `asked`) nor, after a response on the live
+session, the `Shutdown` of its connection (`held`); the pool decides both (`withhold`).
+- A `Connect` is answered with an idle session if one `fits`: `serves_tls` (a modern `https:`
+  fetch, the same host byte for byte, the same port), the same address the fetch asked for,
+  fewer than `MAX_USES` requests, and `young` (made at most `MAX_AGE` = 10000, one hour of the
+  YYYYMMDDHHMMSS clock, before the fetch's time, never after it). `adopt` (`secure.rt`) then
+  checks that the session authenticated its server, accepts the server's chain again under the
+  fetch's anchors at the fetch's time (`trust`'s new `Connection::recheck`: every certificate's
+  validity, notAfter included, at the new time; the signatures checked again), checks the
+  session's server name against the fetch's host, tells the fetch the slot opened, makes the
+  session its live session with `pre` = the session's data so far, and tells the fetch the
+  connection is established. If a check fails before the fetch is told anything, the session is
+  shut and a new connection made (the `expired` case in the rig).
+- A withheld `Shutdown`: the session is kept (`parks`; idle at the next `begin`) only if
+  `reusable_tls` holds: `reusable`'s rules for the response (certain framing, read whole, no byte
+  after it in the parser, no `Connection: close`, uses and idle count below their bounds), the
+  session still Established (`is_connected`: no close_notify received or sent), and no
+  application data after the response (`received_len = pre + got`). Otherwise close_notify and
+  `Shutdown` (`close_held`). A kept or idle session that gets any byte (a close_notify, data no
+  request asked for) or news of its connection is shut and forgotten; one idle for `IDLE_TICKS`
+  is shut.
+- A fetch that failed on a reused session before any byte of a response (`got` 0) is tried once
+  more on a new connection from its copy if `may_retry`.
+
+**Theorems (all proved; `specs/Secure.antt`, `lemmas/Secure.antt`, `proofs/Secure.antt`).**
+- **Item 1, the invariant with a prefix.** Old `LiveAhead s A`: "the session's data is
+  `D ++ A`, D what the parser read (`Got s.fetch D`)". New: "`(P : List ℕ) × (D : List ℕ) ×
+  (length P ≡ s.pre) × (c.received ≡ P ++ D ++ A) × Got s.fetch D`", plus (item 3) `D ≡ []` in
+  OPENING, `s.sent ≡ s.pre` in RECEIVING, `s.got ≡ capped (length D)`, `s.mirror ≡
+  s.fetch.parser`; `Bound` gains `SessionAnchored` (a session held is under the fetch's anchors).
+  `SecureDoneP` (new): "the session authenticated the server (`Authenticated c.trust.anchors
+  c.trust.now c.client`) with `AnchoredP` (anchors parsed from the fetch's, time the fetch's),
+  name ≡ host, `UrlHost`, data `P ++ D ++ E` with `length P ≡ s.pre`, r decoded from `finish
+  (feed (start_with st h) D)`, and (item 3) `modern → s.sent ≡ s.pre`, `s.got ≡ capped (length
+  D)`, `s.mirror ≡ feed (start_with st h) D`". `DoneOk` now says `SecureDoneP`. The old
+  `SecureDone` is unchanged, word for word, and follows for P = [] (`pre ≡ 0`):
+  `secure-done-fresh : s.pre ≡ 0 → SecureDoneP s r → SecureDone s r`, `done-ok-fresh`. `Secure`
+  gains the invariant `fresh` (`pre ≡ 0`), so `Secure::step`'s `done` is still `SecureDone`.
+  `op`, `feed`, `events`, `one`, `open`, `tls_in` re-proved (`op-live`, `op-done`, `open-ok`,
+  `tls-in-ok`, `one-ok`, `up-ok`); `trust::Connection` moves between fetches unchanged except by
+  `recheck` (anchors and time) and `close`.
+- **Item 2, the padlock per reused connection.** `adopt-op` (with `adopt-ok`): the core after
+  `adopt` is `Bound` and `DoneOk`; so a response on a reused session satisfies `SecureDoneP`:
+  authenticated under **this fetch's anchors at this fetch's time** (the chain checked again at
+  the take-over: `recheck`'s `took` and `authenticated` clauses; `AnchoredP` is now `(parse_all
+  s.anchors ≡ Some c.trust.anchors) × (c.trust.now ≡ s.now)`, unconditionally), for **exactly
+  the URL's host** (`c.client.name ≡ s.fetch.host`, checked with `same`, `same-equal`: no
+  coalescing onto another host the certificate covers), scheme https (`s.fetch.transport ≡
+  Tls`). No reuse after the certificate's notAfter follows from the recheck (a chain with a
+  certificate out of its validity at the new time is not `Accepted`). Same port, same address,
+  and the maximum age are the contracts of `serves_tls`, `young` (equal to their specs) and the
+  code of `fits`, not a theorem about the session (see "not established").
+- **Item 3, attribution over the decrypted stream.** `Ready` gains: the news that the
+  connection is established (on which the machine writes its request) comes with nothing
+  reported and not yet given (`ahead' ≡ []`; `one` defers the handshake's end to `up`, after the
+  input's other events, and data in that input fails the fetch), and no data reaches the parser
+  in OPENING (`one` gives data only in RECEIVING). With `Counted` (`op` keeps `got`, `mirror`, and
+  `sent` = the session's data length at the step OPENING → RECEIVING), `SecureDoneP`'s last parts
+  say: the response is parsed from exactly D, the plaintext that arrived after the request was
+  written (`s.sent ≡ s.pre ≡ length P`: P is all the session had reported when the request went
+  out, and D starts right after it), with no unread plaintext before it. A body delimited by the
+  connection's end still needs close_notify: a TCP FIN while the session is live fails the fetch
+  (`dispatch` 4), and the machine's close comes only from `PeerClosed` (`OneRel`). A session that
+  received close_notify is never kept (`reusable_tls` requires `est_phase`, false once Closed).
+- **Item 4, the pools' decisions.** `Pool::step` (plain): `ensures kept` — a connection is kept
+  (`parks` changes) only on a step returning `Done r` with `reusable fetch mirror r uses n`
+  true; `ensures retry` — a retry (`retries` changes) only if `may_retry (settled (react fetch
+  ev)) reused (saw seen fetch ev) retried` held, `retried` false before and true after; `ensures
+  once` — once retried, never again. `SecurePool::settle` (where the https decisions are made):
+  `kept` with `reusable_tls` of the session then, `retry` with `may_retry fetch reused (got > 0)
+  retried`, `once`; `SecurePool::step`: `done` (`DoneOk`) and `once`.
+
+**Tested (`tests/keep.py`, second part, `build/tlskeep.elf`).** Two TLS 1.3 servers (Python's
+ssl) count handshakes and log every decrypted request with its session: three requests on one
+session (t1–t3, one handshake); stray data on an idle session (dropped; the next fetch makes a
+new session and gets its own response); a second response in the same session (`surplus`: the
+first answered, the session not kept); close_notify on a kept session (dropped); a body ended by
+close_notify (answered, not kept); reuse ten minutes later (the chain checked again); at 12:40,
+after the leaf's notAfter (12:30), the idle session is not used and the new handshake fails
+(`TlsFailed(42)`); a session two hours old is not used (`young`); a server closing a reused
+session at the next request (the GET tried again once on a new session). 18 lines, 18 requests
+on 8 sessions, 9 handshakes attempted, each checked.
 
 ## What is only tested
 
@@ -805,13 +912,20 @@ server-name clause carried across. This wave did not change `Secure`'s invariant
   this wave does not change. (Wave 66: both done for a fetch made `modern`; see above.) Header limits are `wire`'s (a line at most 8192 bytes, status line,
   headers and trailers at most 65536 bytes together), with no separate count limit. Redirects:
   nothing new (up to 5, which also stops loops; `https:` to `http:` is followed for a page, which
-  then loses the padlock, and refused for a script's request by nav). Keep-alive is not done:
-  every fetch opens its own connection and closes it after the response; reusing one would need
-  the machine to outlive `Done` and the `Secure` wrapper to hand its session on, and
-  `SecureDone`/`Bound` are stated per fetch. The cache: `private`, `s-maxage`, `must-revalidate`,
+  then loses the padlock, and refused for a script's request by nav). Keep-alive: done in waves
+  66 (`Pool`, plain) and 68 (`SecurePool`, TLS). The cache: `private`, `s-maxage`, `must-revalidate`,
   heuristic freshness, `Age`, updating stored headers from a 304, and invalidation after an
   unsafe method are not done; no theorem ties an entry to the server's bytes (only to what
   `store` was given).
+
+- **Wave 68, not established.** That a reused session is for the same port and address, and at
+  most `MAX_AGE` old, is the code of `fits` (whose parts `serves_tls` and `young` equal their
+  specs), not a theorem about the session or the response; the padlock (`SecureDoneP`) does
+  not depend on them. `SecurePool::step` states `done` and `once`; its `kept` and `retry` are
+  stated on `settle`, where the decisions are made, not lifted to `step`. The idle list's
+  sessions are not covered by an invariant: `adopt` checks everything it needs at take-over.
+  Expiry while a response is being read is not checked (the chain is checked at the take-over
+  and when the session is made).
 
 ## Mutation checks
 
@@ -876,3 +990,17 @@ Wave 66 mutations (spec and code changed together unless said):
 | Pool keeps a connection with bytes after the response (no `surplus` test) | proofs pass | `tests/keep.py`: after-smuggle on connection 1, 6 connections, not 7 (no theorem about `Pool`) |
 | Strict mode accepts Transfer-Encoding with Content-Length (`wire`) | proofs pass | `wire` test `strict_mode` (no theorem names the refusal) |
 | Referer sent from https to http | fails | `referer-downgrade` |
+
+Wave 68 mutations (code only, each run with `tools/rbuild run //fetch:fetch.dev -- --only
+secure|pool|spool`, the file then restored):
+
+| Mutation | Build | Failed at |
+|---|---|---|
+| `adopt` takes the session up without `recheck` | fails | `secure-adopt` (no `took` fact: `AnchoredP` under the fetch's anchors and time unproved) |
+| `adopt` without the server-name checks (`same`) | fails | `secure-adopt` (name ≡ host unproved) |
+| `one` passes the session's data to the machine outside RECEIVING | fails | `secure-one` (`OneRel`) |
+| `op` does not record `sent` at OPENING → RECEIVING (`c.sent = 0`) | fails | `secure-op` (`Op`: `Counted`) |
+| `Pool` keeps a connection whatever `reusable` says (`… \|\| true`) | fails | `pool-impl-Pool-done_step` (loop invariant) |
+| `Pool` retries whatever `may_retry` says (`… \|\| true`) | fails | `pool-impl-Pool-after` (`retry`, `once`) |
+| `SecurePool` keeps a session whether or not it is Established (close_notify) | fails | `spool-impl-SecurePool-keeps` |
+| `fits` without `young`, or without the port check | not run | only `tests/keep.py` (a3, after-surplus) would catch them: no theorem about `fits` |
