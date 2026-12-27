@@ -31,6 +31,10 @@ pub struct Parser {
     /// Within the body of a class that extends another, the base class's name (0 elsewhere):
     /// `super` refers to it.
     base: usize,
+    /// (Wave 71) Within a class body, the hidden name of the function that sets the instance
+    /// fields (called with the new object as `this`), and whether a `super(…)` call refers to it.
+    fields_fn: usize,
+    fields_used: bool,
     /// The default values of the parameters just read (name, expression), and whether they use
     /// `this`: the next function body starts with them.
     defaults: Vec<(usize, usize)>,
@@ -58,6 +62,11 @@ pub struct Parser {
     knext: usize,
     /// Set while the operand of a unary operator is read (`unary` takes it).
     no_pow: bool,
+    /// (Wave 71) Whether the current code is strict (a `"use strict"` directive of the script or
+    /// of an enclosing function, or a class body).
+    strict: bool,
+    /// (Wave 71) Whether `arguments` occurs in the current function (or an arrow in it).
+    args_used: bool,
     /// (Wave 49) The raw texts of the template tokens (`Lexed.raws`).
     raws: Vec<(usize, usize, bool)>,
 }
@@ -72,7 +81,8 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0, fkind: 0, next_kind: 0, knext: 0, no_pow: false, raws };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0, fkind: 0, next_kind: 0, knext: 0, no_pow: false, raws, strict: false, args_used: false, fields_fn: 0, fields_used: false };
+    p.strict = p.directive();
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -90,8 +100,18 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _, fkind: _, next_kind: _, knext: _, no_pow: _, raws: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _, fkind: _, next_kind: _, knext: _, no_pow: _, raws: _, strict: _, args_used: _, fields_fn: _, fields_used: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
+}
+
+/// (Wave 71) Whether atom a is among xs.
+fn has_atom(xs: &[usize], a: usize) -> bool {
+    for &x in xs {
+        if x == a {
+            return true;
+        }
+    }
+    false
 }
 
 fn unexpected(at: usize) -> SynErr {
@@ -341,6 +361,51 @@ impl Parser {
     }
 
     /// A fresh hidden name: U+E000, `t` and a number.
+    /// (Wave 71) Whether the directive prologue starting at the current token (string literal
+    /// statements) holds `"use strict"`. Reads ahead only; the statements are parsed as usual.
+    fn directive(&self) -> bool {
+        let mut k: usize = 0;
+        for _i in 0..64u32 {
+            let a = match self.token_at(k).tok {
+                Tok::Str(a) => a,
+                _ => return false,
+            };
+            let next = self.token_at(k.saturating_add(1));
+            let ends = match next.tok {
+                Tok::Punct(p) => p == P_SEMI || p == P_RBRACE,
+                Tok::Eof => true,
+                _ => next.nl,
+            };
+            if !ends {
+                return false;
+            }
+            if a < self.atoms.len() && same(self.atoms[a].as_slice(), b"use strict") {
+                return true;
+            }
+            k = if is_punct(next.tok, P_SEMI) { k.saturating_add(2) } else { k.saturating_add(1) };
+        }
+        false
+    }
+
+    /// (Wave 71) A parameter named n again: the earlier ones among `items` get hidden names (the
+    /// last parameter of a name wins, as in sloppy-mode ECMAScript).
+    fn rename_dup(&mut self, items: &[usize], n: usize)
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        for &it in items {
+            let same_name = match self.node_at(it) {
+                Node::Ident(m) => m == n,
+                _ => false,
+            };
+            if same_name {
+                let t = self.temp();
+                if it < self.nodes.len() {
+                    self.nodes[it] = Node::Ident(t);
+                }
+            }
+        }
+    }
+
     fn temp(&mut self) -> usize
         ensures { self.new.fuel ≡ self.old.fuel }
     {
@@ -866,6 +931,15 @@ impl Parser {
         }
         let outer_base = self.base;
         self.base = base;
+        // (Wave 71) A class body is strict code.
+        let outer_strict = self.strict;
+        self.strict = true;
+        let ft = self.temp();
+        let outer_fields_fn = self.fields_fn;
+        let outer_fields_used = self.fields_used;
+        self.fields_fn = ft;
+        self.fields_used = false;
+        let mut fields: Vec<usize> = Vec::new();
         let mut ctor = 0;
         let mut rest: Vec<usize> = Vec::new();
         let mut accs: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -902,6 +976,42 @@ impl Parser {
                 let call = self.add(Node::Call(m, l.0, l.1));
                 let x = self.add(Node::Expr(call));
                 rest.push(x);
+                continue;
+            }
+            if self.field_ahead() {
+                // (Wave 71) A field `k = e;` (or `k;`, `#k = e;`): `this.k = e` in the fields
+                // function (each new object), or for a static one in
+                // `(function () { this.k = e; }).call(Name)` with the other static members.
+                let k = match self.prop_name() {
+                    Ok(k) => k,
+                    Err(e) => return Err(e),
+                };
+                let init = if self.eat(P_ASSIGN) {
+                    match self.assign(d - 1) {
+                        Ok(e) => e,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    self.add(Node::Ident(A_UNDEFINED))
+                };
+                self.eat(P_SEMI);
+                let th = self.add(Node::Ident(A_THIS));
+                let m = self.add(Node::Member(th, k));
+                let a = self.add(Node::Assign(P_ASSIGN, m, init));
+                let x = self.add(Node::Expr(a));
+                if is_static {
+                    let one = [x];
+                    let f = self.this_fn(one.as_slice());
+                    let fm = self.add(Node::Member(f, A_CALL));
+                    let c = self.add(Node::Ident(name));
+                    let onec = [c];
+                    let l = self.add_list(onec.as_slice());
+                    let call = self.add(Node::Call(fm, l.0, l.1));
+                    let y = self.add(Node::Expr(call));
+                    rest.push(y);
+                } else {
+                    fields.push(x);
+                }
                 continue;
             }
             let which = self.accessor_ahead();
@@ -980,8 +1090,26 @@ impl Parser {
             }
         }
         self.base = outer_base;
+        self.strict = outer_strict;
+        let used = self.fields_used;
+        self.fields_fn = outer_fields_fn;
+        self.fields_used = outer_fields_used;
+        let implicit = ctor == 0;
         if ctor == 0 {
             ctor = self.default_ctor(name, base);
+        }
+        if fields.len() != 0 || used {
+            // (Wave 71) `let ft = function () { this.k = e; … };`, called first in the
+            // constructor (with a base: after `super(…)`, and at the end of an implicit one).
+            let f = self.this_fn(fields.as_slice());
+            let fd = self.add(Node::Declarator(ft, f));
+            let one = [fd];
+            let fl = self.add_list(one.as_slice());
+            let decl = self.add(Node::Decl(KW_LET, fl.0, fl.1));
+            items.push(decl);
+            if fields.len() != 0 && (base == 0 || implicit) {
+                ctor = self.with_fields(ctor, ft, base == 0);
+            }
         }
         let dc = self.add(Node::Declarator(name, ctor));
         let one = [dc];
@@ -1013,6 +1141,86 @@ impl Parser {
         items.extend_from_slice(rest.as_slice());
         self.class_accessors(name, accs.as_slice(), items);
         Ok(())
+    }
+
+    /// (Wave 71) Whether a class field comes next: a name followed by `=`, `;`, `}` or a line
+    /// break (not before `(`; `get`, `set` and `async` before a line break start methods).
+    fn field_ahead(&self) -> bool {
+        let named = match self.peek() {
+            Tok::Name(a) => if a == A_GET || a == A_SET || self.async_at(0) { 2 } else { 1 },
+            Tok::Kw(_, _) => 1,
+            _ => 0,
+        };
+        if named == 0 {
+            return false;
+        }
+        let t = self.token_at(1);
+        is_punct(t.tok, P_ASSIGN) || is_punct(t.tok, P_SEMI) || is_punct(t.tok, P_RBRACE)
+            || (named == 1 && t.nl && !is_punct(t.tok, P_LPAREN))
+    }
+
+    /// (Wave 71) `function () { statements }` (strict, using `this`).
+    fn this_fn(&mut self, body: &[usize]) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let bl = self.add_list(body);
+        let none: [usize; 0] = [];
+        let pl = self.add_list(none.as_slice());
+        let t = self.add(Node::Ident(A_THIS));
+        let st = self.add(Node::Ident(A_H_STRICT));
+        let two = [t, st];
+        let vl = self.add_list(two.as_slice());
+        self.add(Node::Func(0, pl.0, pl.1, bl.0, bl.1, vl.0, vl.1, false))
+    }
+
+    /// (Wave 71) `ft.call(this)`.
+    fn fields_call(&mut self, ft: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let f = self.add(Node::Ident(ft));
+        let m = self.add(Node::Member(f, A_CALL));
+        let t = self.add(Node::Ident(A_THIS));
+        let one = [t];
+        let l = self.add_list(one.as_slice());
+        self.add(Node::Call(m, l.0, l.1))
+    }
+
+    /// (Wave 71) Constructor function node f with `ft.call(this);` first (or last), and `this`
+    /// among its names.
+    fn with_fields(&mut self, f: usize, ft: usize, first: bool) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        match self.node_at(f) {
+            Node::Func(nm, ps, pn, bs, bn, vs, vn, ar) => {
+                let c = self.fields_call(ft);
+                let x = self.add(Node::Expr(c));
+                let old = self.list_of(bs, bn);
+                let mut body: Vec<usize> = Vec::new();
+                if first {
+                    body.push(x);
+                }
+                body.extend_from_slice(old.as_slice());
+                if !first {
+                    body.push(x);
+                }
+                let bl = self.add_list(body.as_slice());
+                let mut vars = self.list_of(vs, vn);
+                let mut has_this = false;
+                for &v in vars.as_slice() {
+                    match self.node_at(v) {
+                        Node::Ident(a) => if a == A_THIS { has_this = true; },
+                        _ => {}
+                    }
+                }
+                if !has_this {
+                    let t = self.add(Node::Ident(A_THIS));
+                    vars.push(t);
+                }
+                let vl = self.add_list(vars.as_slice());
+                self.add(Node::Func(nm, ps, pn, bl.0, bl.1, vl.0, vl.1, ar))
+            }
+            _ => f,
+        }
     }
 
     /// The constructor of a class that has none: `function Name() {}`, or with a base
@@ -1629,7 +1837,7 @@ impl Parser {
                 return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
             }
             self.bump();
-            let e = match self.assign(d - 1) {
+            let e = match if pin { self.expr(d - 1) } else { self.assign(d - 1) } {
                 Ok(e) => e,
                 Err(e) => return Err(e),
             };
@@ -1673,7 +1881,9 @@ impl Parser {
             }
             self.bump();
             self.bump();
-            let e = match self.assign(d - 1) {
+            // (Wave 71) `for (k in a, b)`: the object is an Expression (a comma list); `of` takes
+            // an AssignmentExpression.
+            let e = match if is_in { self.expr(d - 1) } else { self.assign(d - 1) } {
                 Ok(e) => e,
                 Err(e) => return Err(e),
             };
@@ -1957,6 +2167,7 @@ impl Parser {
                     Err(e) => return Err(e),
                 }
             };
+            self.rename_dup(items.as_slice(), n);
             let id = self.add(Node::Ident(n));
             let x = if rest { self.add(Node::Spread(id)) } else { id };
             items.push(x);
@@ -2009,6 +2220,9 @@ impl Parser {
         self.switches = 0;
         let outer_in_fn = self.in_fn;
         let outer_this = self.this_used;
+        let outer_strict = self.strict;
+        let outer_args = self.args_used;
+        self.args_used = false;
         self.loops = 0;
         self.in_fn = true;
         self.this_used = defs_this;
@@ -2025,6 +2239,9 @@ impl Parser {
             match self.expect(P_LBRACE) {
                 Ok(()) => {}
                 Err(e) => return Err(e),
+            }
+            if self.directive() {
+                self.strict = true;
             }
             let l = match self.stmts(d - 1, false) {
                 Ok(l) => l,
@@ -2095,9 +2312,23 @@ impl Parser {
         // An arrow's `this` is that of the function around it; any other function that uses
         // `this` has it as a `var` name, which a call binds (`specs.bind_this`).
         self.this_used = if arrow { outer_this || uses_this } else { outer_this };
+        // (Wave 71) Likewise `arguments` (`specs.bind_arguments`), and a strict function has
+        // the hidden `var` name A_H_STRICT (`specs.strict_at`, `specs.bind_this`).
+        let uses_args = self.args_used;
+        self.args_used = if arrow { outer_args || uses_args } else { outer_args };
+        let fn_strict = self.strict;
+        self.strict = outer_strict;
         let mut ids: Vec<usize> = Vec::new();
         if uses_this && !arrow {
             let x = self.add(Node::Ident(A_THIS));
+            ids.push(x);
+        }
+        if fn_strict && !arrow {
+            let x = self.add(Node::Ident(A_H_STRICT));
+            ids.push(x);
+        }
+        if uses_args && !arrow && !has_atom(inner.as_slice(), A_ARGUMENTS) {
+            let x = self.add(Node::Ident(A_ARGUMENTS));
             ids.push(x);
         }
         for &v in inner.as_slice() {
@@ -2456,6 +2687,9 @@ impl Parser {
                     let two = [o, k];
                     Ok(self.call_of(A_H_DELETE, two.as_slice()))
                 }
+                // (Wave 71) `delete name`: true for a name bound nowhere, else false
+                // (`specs.unary`; a variable is never deleted).
+                Node::Ident(_) => Ok(self.add(Node::Unary(KW_DELETE + 100, e))),
                 _ => {
                     let t = self.add(Node::Bool(true));
                     Ok(self.add(Node::Comma(e, t)))
@@ -2825,6 +3059,9 @@ impl Parser {
                     return self.function(d - 1, false, true);
                 }
                 self.bump();
+                if a == A_ARGUMENTS {
+                    self.args_used = true;
+                }
                 Ok(self.add(Node::Ident(a)))
             }
             Tok::Tpl(_, _) => self.template(d - 1),
@@ -2916,7 +3153,14 @@ impl Parser {
         }
         let l = self.add_list(items.as_slice());
         let callee = self.add(Node::Member(target, A_CALL));
-        Ok(self.add(Node::Call(callee, l.0, l.1)))
+        let call = self.add(Node::Call(callee, l.0, l.1));
+        if target == b && self.fields_fn != 0 {
+            // (Wave 71) `super(…)` then the class's fields: `(B.call(this, …), ft.call(this))`.
+            self.fields_used = true;
+            let fc = self.fields_call(self.fields_fn);
+            return Ok(self.add(Node::Comma(call, fc)));
+        }
+        Ok(call)
     }
 
     fn template(&mut self, d: usize) -> Result<usize, SynErr>

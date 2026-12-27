@@ -273,6 +273,7 @@ Object.defineProperty(AggregateError.prototype, "name", { value: "AggregateError
 var @symbols = 0;
 // (Wave 49) `Symbol()` (no description) leaves out the space before it; `new Symbol()` throws.
 function Symbol(d) {
+  "use strict";
   if (this !== undefined) throw new TypeError("Symbol is not a constructor");
   @symbols++;
   // (`concat`, not `+`: a symbol does not convert to a string.)

@@ -2747,3 +2747,15 @@ From `image` on the display:
 - **A property not proved can still be tested exhaustively on the model**: boxes'
   `model/props.py` asserts the flex theorems on every container of the random pages (no binary
   needed), with the premise written on the result.
+- **(scriptweb) Adding a field to `script::St` broke a proof in another crate**: nav's
+  `scripts-impl-Session-scripts_begin` returns-clause (a `grind_qf` over the whole state) failed
+  once `St` had one more field, even with nothing in nav changed. Keep new engine state in the
+  heap instead (wave 71 keeps the global object in a hidden first variable of the global scope,
+  and array expandos in the existing `hexp` list) and build `//nav:nav` after any change to a
+  struct another crate's proofs see.
+- **(scriptweb) An object-literal proof grew past the default tactic once the state grew**:
+  moving one arm (`prop_go`'s computed key) into a function of its own, with its own spec and
+  size (`8 * d + 1`), made both proofs go through unchanged.
+- **(scriptweb) `rattle_test` has no test filter**: to split a slow target, move tests to a
+  second crate (`//script/corpus_test`, a library depending on `//script` with only
+  `#[cfg(test)]` items), and have the generator write both files.
