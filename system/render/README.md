@@ -164,6 +164,9 @@ colours and margins. Always: the children of `center` get auto side margins (Chr
 end the string or the rule (`hok`), so a page cannot inject CSS through an attribute.
 
 Not mapped: `background` images, `dir`, `hr size`, table `frame`/`rules`, `col span`.
+Written but not yet visible: the hints for image `border` and list `type` (`a`, `i`, `square`, …)
+are in the sheet, but boxes draws no border around an image and only disc and decimal markers
+(`corpus/34-hints-font.html` against Chrome shows both).
 
 API: `hints_text(dom) -> Vec<u8>` (the sheet text), `hints(tag, attrs)` (one element's rules),
 `ahints` (one attribute's), `hlegacy(value) -> Option<u32>` (a legacy colour). css gained
@@ -183,8 +186,14 @@ unsafe values give nothing), `wave72_hints_lay_out` (a 50% table in `center` lai
 with its `bgcolor` and a cell's). Compared with headless Chrome (network blocked) on a saved copy
 of news.ycombinator.com at 720 and 1024 px and on `tests/realweb/hn-table-attrs.html`: the orange
 header bar, the #f6f6ef 85% table centred, left-aligned stories and right-aligned ranks match.
+Corpus pages `corpus/33-hints-table.html` (bgcolor incl. legacy values, % and px widths,
+`center`, cellpadding/cellspacing, align/valign, nowrap, border, an aligned table) and
+`corpus/34-hints-font.html` (font, hr, img align/hspace/vspace, br clear, list type, body
+margins and link colour) match Chrome at 720 px up to fonts, but for the two items above.
 
-Mutation check: see the end of this section's list in "Mutation checks".
+Mutation check (`tools/rbuild run //render:render.dev -- --only hints`, then reverted and
+touched): `hclear` (code only) maps `clear="right"` to `left`: fails in `hints-hclear` (≡
+`specs.hclear`).
 
 ## Proved (code ≡ spec, and theorems about the spec)
 

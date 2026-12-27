@@ -562,6 +562,12 @@ the surface) and `paint_list`'s `pixels` hold as before (the gap lines go throug
 under "ab cd" in the console font; 32 px for two underlined elements with a plain space
 between), and the model's painter does the same (`model/check.py`).
 
+Mutation check (`tools/rbuild run //boxes:boxes.dev -- --only compose`, then reverted and
+touched): `dcol` (code only) gives a px column its share of the room too: fails in
+`compose-dcol` (≡ `specs.dcol`).
+`gap_frag` (test-only, nothing is proved about it) returning None for every gap: `tools/rbuild
+test //boxes:boxes_test` fails in `wave72_underline_spans_spaces`.
+
 Restated (wording): `distribute`'s `ensures result ≡ specs.distribute cmin.now cmax.now
 cfix.now inner` and its `fills` clause now carry `cfix`; `display_list`'s `inside` is unchanged.
 
