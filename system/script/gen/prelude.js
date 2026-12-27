@@ -690,3 +690,193 @@ function structuredClone(v) {
   };
   return go(v);
 }
+// ---- (Wave 71) Reflect, Proxy (a partial one), WeakRef and FinalizationRegistry (strong),
+// Intl (fixed en-US formats), JSON's replacer/indent/reviver, and eval / Function refused.
+function @robj(o, f) {
+  if (o === null || (typeof o !== "object" && typeof o !== "function")) throw new TypeError("Reflect." + f + " called on non-object");
+  return o;
+}
+var Reflect = {
+  apply: (f, t, a) => { if (typeof f !== "function") throw new TypeError("Function.prototype.apply was called on " + f + ", which is not a function"); return f.apply(t, a); },
+  construct: (F, a) => { if (typeof F !== "function") throw new TypeError(F + " is not a constructor"); return new F(...a); },
+  defineProperty: (o, k, d) => { @robj(o, "defineProperty"); try { Object.defineProperty(o, k, d); return true; } catch (e) { return false; } },
+  deleteProperty: (o, k) => { @robj(o, "deleteProperty"); try { return delete o[k]; } catch (e) { return false; } },
+  get: (o, k) => @robj(o, "get")[k],
+  getOwnPropertyDescriptor: (o, k) => Object.getOwnPropertyDescriptor(@robj(o, "getOwnPropertyDescriptor"), k),
+  getPrototypeOf: (o) => Object.getPrototypeOf(@robj(o, "getPrototypeOf")),
+  has: (o, k) => k in @robj(o, "has"),
+  isExtensible: (o) => Object.isExtensible(@robj(o, "isExtensible")),
+  ownKeys: (o) => Object.getOwnPropertyNames(@robj(o, "ownKeys")),
+  preventExtensions: (o) => { Object.preventExtensions(@robj(o, "preventExtensions")); return true; },
+  set: (o, k, v) => { @robj(o, "set"); try { o[k] = v; return true; } catch (e) { return false; } },
+  setPrototypeOf: (o, p) => { @robj(o, "setPrototypeOf"); try { Object.setPrototypeOf(o, p); return true; } catch (e) { return false; } },
+};
+// A Proxy of a function calls the `apply` trap; of an object, it is a new object with an accessor
+// for each own property the target has when the proxy is made, which calls the `get` and `set`
+// traps. Not trapped: properties added later, `has`, `deleteProperty`, `ownKeys`, `construct`.
+class Proxy {
+  constructor(target, handler) {
+    if (target === null || (typeof target !== "object" && typeof target !== "function") || handler === null || typeof handler !== "object") {
+      throw new TypeError("Cannot create proxy with a non-object as target or handler");
+    }
+    if (typeof target === "function") {
+      return function (...a) { return typeof handler.apply === "function" ? handler.apply(target, this, a) : target.apply(this, a); };
+    }
+    const p = Array.isArray(target) ? [] : Object.create(Object.getPrototypeOf(target));
+    for (const k of Object.getOwnPropertyNames(target)) {
+      if (Array.isArray(target) && k === "length") continue;
+      Object.defineProperty(p, k, {
+        get: () => typeof handler.get === "function" ? handler.get(target, k, p) : target[k],
+        set: (v) => { if (typeof handler.set === "function") handler.set(target, k, v, p); else target[k] = v; },
+        enumerable: true, configurable: true,
+      });
+    }
+    return p;
+  }
+}
+class WeakRef {
+  constructor(t) { this["@t"] = @objkey(t); }
+  deref() { return this["@t"]; }
+}
+class FinalizationRegistry {
+  constructor(f) { if (typeof f !== "function") throw new TypeError("FinalizationRegistry: cleanup must be callable"); }
+  register(t) { @objkey(t); }
+  unregister(t) { return false; }
+}
+class EvalError extends Error {}
+Object.defineProperty(EvalError.prototype, "name", { value: "EvalError", writable: true, configurable: true });
+function @noeval() { throw new EvalError("Code generation from strings is not supported"); }
+function eval(s) {
+  if (typeof s !== "string") return s;
+  const t = s.trim();
+  if (t === "this" || t === "this;") return globalThis;
+  return @noeval();
+}
+function Function(...a) {
+  const body = a.length === 0 ? "" : String(a[a.length - 1]).trim();
+  if (body === "") return function () {};
+  if (/^return\s*\(?\s*this\s*\)?\s*;?$/.test(body)) return function () { return globalThis; };
+  return @noeval();
+}
+// ---- Intl: en-US only, fixed formats (dates in UTC, the engine's only time zone).
+function @group(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i++) { if (i > 0 && (s.length - i) % 3 === 0) out += ","; out += s[i]; }
+  return out;
+}
+function @fmtnum(x, min, max, grouping) {
+  x = Number(x);
+  if (x !== x) return "NaN";
+  if (x === Infinity) return "\u221E";
+  if (x === -Infinity) return "-\u221E";
+  const neg = x < 0 || (x === 0 && 1 / x < 0);
+  const s = Math.abs(x).toFixed(max);
+  const dot = s.indexOf(".");
+  let i = dot < 0 ? s : s.slice(0, dot);
+  let f = dot < 0 ? "" : s.slice(dot + 1);
+  while (f.length > min && f[f.length - 1] === "0") f = f.slice(0, -1);
+  return (neg ? "-" : "") + (grouping ? @group(i) : i) + (f.length > 0 ? "." + f : "");
+}
+class @NumberFormat {
+  constructor(locale, o) {
+    o = o === undefined ? {} : o;
+    const style = o.style === undefined ? "decimal" : o.style;
+    const dmin = style === "currency" ? 2 : 0, dmax = style === "currency" ? 2 : style === "percent" ? 0 : 3;
+    this["@o"] = { locale: "en-US", numberingSystem: "latn", style: style, currency: o.currency, useGrouping: o.useGrouping !== false,
+      minimumFractionDigits: o.minimumFractionDigits === undefined ? Math.min(dmin, o.maximumFractionDigits === undefined ? dmin : o.maximumFractionDigits) : o.minimumFractionDigits,
+      maximumFractionDigits: o.maximumFractionDigits === undefined ? Math.max(dmax, o.minimumFractionDigits === undefined ? 0 : o.minimumFractionDigits) : o.maximumFractionDigits };
+  }
+  format(x) {
+    const o = this["@o"];
+    if (o.style === "percent") return @fmtnum(Number(x) * 100, o.minimumFractionDigits, o.maximumFractionDigits, o.useGrouping) + "%";
+    const t = @fmtnum(x, o.minimumFractionDigits, o.maximumFractionDigits, o.useGrouping);
+    if (o.style === "currency") {
+      const sym = o.currency === undefined || o.currency.toUpperCase() === "USD" ? "$" : o.currency.toUpperCase() + "\u00A0";
+      return t[0] === "-" ? "-" + sym + t.slice(1) : sym + t;
+    }
+    return t;
+  }
+  resolvedOptions() { return Object.assign({}, this["@o"]); }
+}
+function @hm(d, secs) {
+  const h = d.getUTCHours(), h12 = h % 12 === 0 ? 12 : h % 12;
+  return h12 + ":" + @pad(d.getUTCMinutes(), 2) + (secs ? ":" + @pad(d.getUTCSeconds(), 2) : "") + (h < 12 ? " AM" : " PM");
+}
+class @DateTimeFormat {
+  constructor(locale, o) {
+    o = o === undefined ? {} : o;
+    const t = o.hour !== undefined || o.minute !== undefined || o.timeStyle !== undefined;
+    const d = o.year !== undefined || o.month !== undefined || o.day !== undefined || o.dateStyle !== undefined || !t;
+    this["@o"] = { locale: "en-US", calendar: "gregory", numberingSystem: "latn", timeZone: "UTC", date: d, time: t, secs: o.second !== undefined || o.timeStyle === "medium" };
+  }
+  format(x) {
+    const v = x === undefined ? new @Date() : new @Date(x);
+    if (v.getTime() !== v.getTime()) throw new RangeError("Invalid time value");
+    const o = this["@o"];
+    const ds = (v.getUTCMonth() + 1) + "/" + v.getUTCDate() + "/" + v.getUTCFullYear();
+    return o.date && o.time ? ds + ", " + @hm(v, o.secs) : o.time ? @hm(v, o.secs) : ds;
+  }
+  resolvedOptions() { return { locale: "en-US", calendar: "gregory", numberingSystem: "latn", timeZone: "UTC" }; }
+}
+class @Collator {
+  compare(a, b) { return String(a).localeCompare(String(b)); }
+  resolvedOptions() { return { locale: "en-US", usage: "sort", sensitivity: "variant" }; }
+}
+class @PluralRules {
+  select(n) { return Number(n) === 1 ? "one" : "other"; }
+}
+var Intl = { NumberFormat: @NumberFormat, DateTimeFormat: @DateTimeFormat, Collator: @Collator, PluralRules: @PluralRules,
+  getCanonicalLocales: (l) => ["en-US"] };
+@Date.prototype.toLocaleDateString = function () { return new @DateTimeFormat().format(this); };
+@Date.prototype.toLocaleTimeString = function () { return new @DateTimeFormat("en-US", { hour: "numeric", second: "numeric" }).format(this); };
+@Date.prototype.toLocaleString = function () { return new @DateTimeFormat("en-US", { year: "numeric", hour: "numeric", second: "numeric" }).format(this); };
+// ---- JSON.stringify's replacer and indent, JSON.parse's reviver (the engine's JSON does the
+// rest: called directly when they are not given).
+var @jsonS = JSON.stringify, @jsonP = JSON.parse;
+function @jsonWalk(h, k, rev) {
+  const v = h[k];
+  if (v !== null && typeof v === "object") {
+    for (const j of Array.isArray(v) ? v.map((x, i) => String(i)) : Object.keys(v)) {
+      const n = @jsonWalk(v, j, rev);
+      if (n === undefined) delete v[j]; else v[j] = n;
+    }
+  }
+  return rev.call(h, k, v);
+}
+function @jsonStr(h, k, rep, keep, gap, ind) {
+  let v = h[k];
+  if (v !== null && (typeof v === "object" || typeof v === "function") && typeof v.toJSON === "function") v = v.toJSON(k);
+  if (rep !== undefined) v = rep.call(h, k, v);
+  if (v === null || typeof v !== "object") return @jsonS(v);
+  const inner = ind + gap;
+  const sep = gap === "" ? "," : ",\n" + inner;
+  const open = gap === "" ? "" : "\n" + inner;
+  const close = gap === "" ? "" : "\n" + ind;
+  if (Array.isArray(v)) {
+    if (v.length === 0) return "[]";
+    const parts = [];
+    for (let i = 0; i < v.length; i++) { const s = @jsonStr(v, String(i), rep, keep, gap, inner); parts.push(s === undefined ? "null" : s); }
+    return "[" + open + parts.join(sep) + close + "]";
+  }
+  const parts = [];
+  for (const j of keep === undefined ? Object.keys(v) : keep) {
+    if (keep !== undefined && !Object.prototype.hasOwnProperty.call(v, j)) continue;
+    const s = @jsonStr(v, j, rep, keep, gap, inner);
+    if (s !== undefined) parts.push(@jsonS(j) + (gap === "" ? ":" : ": ") + s);
+  }
+  if (parts.length === 0) return "{}";
+  return "{" + open + parts.join(sep) + close + "}";
+}
+var JSON = {
+  parse: (s, rev) => {
+    const v = @jsonP(s);
+    return typeof rev === "function" ? @jsonWalk({ "": v }, "", rev) : v;
+  },
+  stringify: (v, rep, sp) => {
+    const f = typeof rep === "function" ? rep : undefined;
+    const keep = Array.isArray(rep) ? rep.filter((x) => typeof x === "string" || typeof x === "number").map(String) : undefined;
+    let gap = typeof sp === "number" ? " ".repeat(Math.max(0, Math.min(10, Math.trunc(sp)))) : typeof sp === "string" ? sp.slice(0, 10) : "";
+    if (f === undefined && keep === undefined && gap === "") return @jsonS(v);
+    return @jsonStr({ "": v }, "", f, keep, gap, "");
+  },
+};

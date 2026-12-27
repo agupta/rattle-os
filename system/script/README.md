@@ -954,6 +954,65 @@ never freed. dom does not collect yet: it holds script values (listeners, timers
 fetches) that it would have to pass as `extra` (or keep reachable from the global scope), which is
 a change to dom left for a later wave.
 
+### Wave 71: the rest of the library holes (item 3)
+
+All of these are tested against node (`corpus/library_wave71.js`, `corpus/numbers_wave71.js`);
+none has a spec beyond the existing UNSPECIFIED ranges (`lib_string`, `N_FIRST_LIB2`..
+`N_LAST_LIB2`) and the prelude.
+
+- `Object.is` (native, SameValue). `Object.getOwnPropertyNames`/`getOwnPropertyDescriptors` and
+  `Object.setPrototypeOf` were already there.
+- `Reflect` (prelude): `apply`, `construct` (no `newTarget`), `defineProperty`,
+  `deleteProperty`, `get`, `getOwnPropertyDescriptor`, `getPrototypeOf`, `has`, `isExtensible`,
+  `ownKeys` (string keys only: `getOwnPropertyNames`), `preventExtensions`, `set` (no receiver),
+  `setPrototypeOf`; a TypeError for a non-object target.
+- `Proxy` (prelude), partial: of a function, a function that calls the `apply` trap; of an object
+  (or array), a new object with an accessor per own property the target has when the proxy is
+  made, calling the `get` and `set` traps. Not trapped: properties added later, `has`,
+  `deleteProperty`, `ownKeys`, `construct`, `defineProperty`; `p === target` is false and a
+  proxy of an array is not an array of the target's length. (A full Proxy needs the evaluator to
+  call traps on every property access: later.)
+- `WeakRef` and `FinalizationRegistry` (prelude): strong. `deref()` always gives the target, and
+  the cleanup callback never runs. `WeakMap`/`WeakSet` stay strong (as before).
+- `Intl` (prelude), en-US fixed formats: `NumberFormat` (`decimal`, `percent`, `currency` with `$`
+  for USD and the code otherwise, `minimumFractionDigits`, `maximumFractionDigits`,
+  `useGrouping`; rounding is `toFixed`'s), `DateTimeFormat` (`M/D/YYYY`, with `h:mm[:ss] AM` when
+  time fields are asked; always UTC; `resolvedOptions().timeZone` is "UTC"), `Collator`
+  (`localeCompare`), `PluralRules` (`one` for 1, else `other`). `Date.prototype.toLocaleString`,
+  `toLocaleDateString`, `toLocaleTimeString` use them.
+- `JSON.stringify` with a replacer function or key list and an indent; `JSON.parse` with a
+  reviver (prelude wrappers around the engine's JSON, which still does all the work when no such
+  argument is given). Since `JSON` names the prelude, a program that uses JSON loads it (about
+  3 000 heap units, under 10 ms after item 5).
+- `String.prototype.normalize` (native): NFC composes a Latin-1 letter and a following combining
+  grave, acute, circumflex, tilde, diaeresis, ring or cedilla into the precomposed letter; NFD
+  splits those; NFKC/NFKD are taken as NFC/NFD; anything else unchanged; a RangeError (the
+  engine's generic message) for another form.
+- `localeCompare` (native): an approximation of ICU's root collation for ASCII (white space and
+  punctuation, then digits, then letters case-folded; other bytes after by value; then lowercase
+  before uppercase). Not ICU: accented letters sort after `z`, and punctuation keeps byte order.
+- `BigInt` refused: a literal `10n` is a SyntaxError, and the global `BigInt` stays undefined (so
+  feature tests take their fallback; node has it).
+- `eval` and `Function` of a string are refused with an EvalError ("Code generation from strings
+  is not supported"), as a browser does under a CSP without `unsafe-eval`; `eval` of a
+  non-string gives it back, and `eval("this")` / `Function("return this")` (the global-object
+  idiom of bundlers) give the global object. Running new source from inside a script needs the
+  engine to add a program while evaluating one (programs are kept by `Engine`, outside `St`):
+  later. Direct eval's access to local scope is missing too.
+- `new` takes a member expression as the constructor (`new a.b.C()`, `new x[k]()`, `new (f())()`;
+  before, only a name: `new o.F()` was `(new o).F()`).
+- Speed (item 5): number texts with at most 15 digits and a small exponent are read with one
+  float operation (`ops::parse_bits`) instead of `float::parse` (about 1 ms each): number
+  literals, `Number("12")`, `+s`. Loading the prelude went from 0.37 s to under 10 ms; a page of
+  2 000 number literals from 2.4 s to under 10 ms. Not done: number-to-text (`"" + n`, about
+  0.1 ms each through `float::print`, which `specs.num_text` pins), slots or shapes.
+- Not done: class expressions (`var C = class {}`, `{ K: class {} }`) do not parse;
+  `Symbol.iterator` as a readable property of arrays, strings and `arguments`
+  (`[][Symbol.iterator]` is undefined; `for…of`, spread and destructuring of them work, as do
+  Map, Set, generators and objects with their own `[Symbol.iterator]`); built-in prototypes
+  (`Array.prototype`, `String.prototype`, …) still refuse new properties, so polyfills that add
+  to them throw.
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and

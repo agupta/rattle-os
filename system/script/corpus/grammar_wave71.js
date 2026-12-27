@@ -77,3 +77,9 @@ try { throw 1; } catch { console.log("caught"); }
 var la = null; la ??= 5; var lb = 0; lb ||= 6; var lc = 1; lc &&= 7; var ld = 2; ld ??= 9;
 console.log(la, lb, lc, ld);
 var lo = { m: 0 }; lo.m ||= 4; lo["n"] ??= 8; console.log(lo.m, lo.n);
+// new with a member expression as the constructor.
+class K71 { constructor() { this.k = 7; } }
+var ns = { F: function (x) { this.x = x; }, inner: { K: K71 } };
+console.log(new ns.F(3).x, new ns.inner.K().k, new ns["F"](4).x, new (ns.inner.K)().k, new ns.F(5).x + 1);
+var made = new ns.inner.K;
+console.log(made.k, typeof new Date().getTime());

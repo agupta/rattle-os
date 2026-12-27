@@ -401,6 +401,18 @@ html's document of `serialize_full` shown. It maps what the browser shows back t
 `link_node` and `control_node` (the rules above), not with node numbers in html's boxes. See nav's
 README, "Scripts".
 
+### Wave 71 (two fixes)
+
+- `insertBefore(c, r)`, `prepend`, `before` with the node as its own reference (`r` = `c`, a
+  child of the parent): the reference becomes `c`'s next sibling, as the DOM standard's
+  pre-insert says, so `p.insertBefore(c, c)` leaves `c` in place instead of throwing a
+  HierarchyRequestError. Proved: `ins_any` is restated through `specs.self_ref`
+  (`specs/Build.antt`; old wording `insert_s d p c r`), and `edit::self_ref` meets it.
+- `document.currentScript`: the running script's element while a page script runs
+  (`run_script` sets the prelude's `__cur_script` to its index among the page's scripts,
+  external ones counted, `__next_script`), null afterwards (timers, events). Tested only
+  (`self_reference_and_current_script`); not established for scripts nav runs out of order.
+
 ## What is proved
 
 The crate is `#![total]`. Every function terminates (each loop has a measure). No function
