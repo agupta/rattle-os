@@ -2759,3 +2759,21 @@ From `image` on the display:
 - **(scriptweb) `rattle_test` has no test filter**: to split a slow target, move tests to a
   second crate (`//script/corpus_test`, a library depending on `//script` with only
   `#[cfg(test)]` items), and have the generator write both files.
+- **(scriptweb) A `const` array's length is part of its type**: `const KNOWN: [&[u8]; 202]`
+  with 203 entries fails in the interface step with a confusing `expected &[u8; 0]` on every
+  entry; bump the count with the list.
+- **(scriptweb) Two loops in one function**: the second unlabeled loop that mutates the same
+  variable gets an unpredictable given name; label it (`'ctor: loop`, `break 'ctor`) and give
+  `ctor` / `ctor-measure` in the record.
+- **(scriptweb) Loops over constant tables**: `while i < TABLE.len()` needs a measure, and
+  `length TABLE` is not in `now`; add a literal bound to the condition (`i < 64 && …`) and use
+  `64 - now.i`.
+- **(scriptweb) Overflow goals in parsing loops**: guard digit accumulation with
+  `saturating_mul`/`saturating_add` rather than a count check the tactic cannot carry across
+  iterations; the count check still decides the value.
+- **(scriptweb) A hand proof that reads a `known` field ties a mutation test to field names**:
+  removing the call that produced the field fails with "record has no field", which still fails
+  the build but for a structural reason; mutate the callee's body instead to see the goal fail.
+- **(scriptweb) Where `float::parse` is slow**: about 1 ms per call whatever the text; a Clinger
+  fast path (≤ 15 digits, |e| ≤ 19, one `mul`/`div`) in front of it made the prelude load 40×
+  faster. `float::print` is about 0.1 ms, but `specs.num_text` pins it.
