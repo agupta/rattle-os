@@ -251,6 +251,7 @@ impl Session {
 pub fn link_under(g: &Gpage, px: u32, py: u32) -> Option<Vec<u8>>
 pub fn node_box(g: &Gpage, n: usize, link: bool) -> Option<Gbox>
 pub fn control_of(d: &Dom, n: usize) -> Option<usize>
+pub fn empty_input(d: &Dom, n: usize) -> bool  // (wave 74) an input with no value: gpaint's caret at its start
 pub fn decode_picture(body: &[u8]) -> Option<Picture>   // png, gif, jpeg by signature, with alpha
 ```
 

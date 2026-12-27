@@ -618,6 +618,19 @@ test //boxes:boxes_test` fails in `wave72_underline_spans_spaces`.
 Restated (wording): `distribute`'s `ensures result ≡ specs.distribute cmin.now cmax.now
 cfix.now inner` and its `fills` clause now carry `cfix`; `display_list`'s `inside` is unchanged.
 
+## Wave 74 (integrate): waves 70 and 72 together
+
+Both waves added `src/deco.rt`: paint's decorated painter keeps that name, and hn's `gap_frag`
+is now `src/gap.rt` (unchanged). The gap lines are drawn in `dl_x`, after every word, whichever
+way the word was painted (`frag_ops`, or `deco::frag_x` for an image's decoration, an opacity or an
+ellipsis). `display_list`/`paint` and `display_list_x`/`paint_x` both build their lists through
+`dl_x`, so both get them. In a block whose text overflows with an ellipsis, a gap's lines are cut
+at the ellipsis' right edge (the clip's right side becomes the ellipsis position), as the word's
+own lines are cut where the ellipsis starts. No theorem's wording changed: `inside` of
+`display_list`/`display_list_x`/`dl_x` holds as before, because the gap lines go through
+`deco_ops` and `push_op`. The model (`model/model.py`) draws the gaps on the undecorated path
+only; it has no ellipsis.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is

@@ -741,6 +741,14 @@ appends). The tab title shows only with two or more tabs (one tab: no strip, as 
   kept decoded twice (once for the cell browser, once with alpha for render) up to 8 Mpx.
 - Workarounds for crates not touched (`boxes`, `script`, `css`, `font`): no inline control boxes
   (above); a script's DOM snapshot is laid out whole after each round (no incremental layout).
+- (Wave 74) Since wave 70, render shows an empty single-line text field as one U+00A0, so it is a
+  line high and can be clicked. Two places now handle it. The caret of a focused empty field is
+  drawn at the field's start, as browsers draw it, not after the filler (nav's `gpaint`, so gweb
+  and the desktop's F5 window agree; `tests/gweb.py`'s "dump focus" draws it so). The filler is
+  not page text: gweb's `page_words` leaves it out, so Ctrl+A, the copy and the highlight end
+  at the last real word (`tests/gweb.py`'s "selall"). Both checks are made with nav's
+  `empty_input`: an `input` whose `value` is missing or empty. A field holding a placeholder also
+  gets its caret at its start. Tested only.
 
 ## Only tested
 
