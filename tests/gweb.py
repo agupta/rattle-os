@@ -203,7 +203,10 @@ STYLE62 = b"<style>body{font-family:sans-serif;font-size:22px} td{border:1px sol
 MISNEST = (b"<!doctype html><html><head><title>Misnested</title>" + STYLE62 + b"</head><body><h1>Misnested</h1>"
            b"<p><b>bold <i>both</b> italic</i> plain</p><p>one<p>two<table><tr><td>cell</td></tr>stray</table>"
            b"<ul><li>a<li>b</ul><p><a href=\"/c/13-vars.html\">link <div>block</div> after</a></p></body></html>")
-MISNEST_TREE = (b"<!doctype html><html><head><title>Misnested</title>" + STYLE62 + b"</head><body><h1>Misnested</h1>"
+# (Wave 67) The link's page was visited earlier in the session (same origin): gweb draws it in the
+# UA's visited colour, which this tree (laid out with no history) gets from a rule of its own.
+MISNEST_TREE = (b"<!doctype html><html><head><title>Misnested</title>" + STYLE62
+                + b"<style>a[href=\"/c/13-vars.html\"]{color:#551a8b}</style></head><body><h1>Misnested</h1>"
                 b"<p><b>bold <i>both</i></b><i> italic</i> plain</p><p>one</p><p>two</p>stray<table><tbody><tr><td>cell</td></tr></tbody></table>"
                 b"<ul><li>a</li><li>b</li></ul><p><a href=\"/c/13-vars.html\">link </a></p><div><a href=\"/c/13-vars.html\">block</a></div>"
                 b"<a href=\"/c/13-vars.html\"> after</a><p></p></body></html>")

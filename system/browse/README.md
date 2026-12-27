@@ -711,7 +711,11 @@ link in the status line (dump `hover`), `.b:hover` with its `title` in the statu
 (`hoverbox`), `:active` (`active`), `input:focus` after a click (`focus`), `:visited` for the
 same origin only (`visited`), `:target` (`target`). Existing dumps that changed: those of pages
 taller than the viewport now show the scroll bar and are laid out 1012 wide (session dumps `b`,
-`c`, `keys` and any other long page; the model draws the bar from the frame line's `vw`).
+`c`, `keys` and any other long page; the model draws the bar from the frame line's `vw`); the
+reference of `misnest` gained a rule colouring its link as visited (its target was visited
+earlier in the session, so gweb draws it `:visited`). Fixed on the way: gweb's profile save now
+loops over short writes (`write_all_at`): the nucleus cuts a disk write at a 64 KiB window, and
+the longer session's log crossed one, which stopped every later save.
 
 **Not established / limits (gweb).** The caret inside a field is kept by gweb (edits are replayed
 to the browser as Backspaces and keys, so browse's typing contracts still describe the field)
