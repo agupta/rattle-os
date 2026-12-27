@@ -32,6 +32,9 @@ node is under a point.
     (x, y) when the page is scrolled `scroll_y`: boxes' `hit_at` at page point `(x, y +
     scroll_y)`, so fixed boxes are hit where they are seen. (`node_at` takes page points and
     treats fixed boxes as unscrolled.)
+- Wave 65 (additions): `ua_sheet3()` (the UA sheet read in box3 mode, the first sheet
+  `page_sheets` now gives); `Frame` gains `flex`, `grid`, `deco`, `ui` (the box3 style's parts
+  beside `b`, its `base`). No signature changed.
 - Budgets: `MAX_NODES = 200000` nodes, `MAX_BYTES = 2^25` bytes of text (dom's budgets).
 
 ### What the item list holds (`specs/Items.antt`, `specs/Text.antt`)
@@ -80,6 +83,58 @@ letters). Comments add nothing. List numbers: `li` count `li` siblings before th
 The UA sheet is css's `ua_box_text` plus `model/ua_extra.css` (form control borders, padding and
 font size; `input[type=hidden]` hidden; textarea monospace pre-wrap). The canvas colour is the root
 element's background, else the body's, else white.
+
+## Wave 65 (flex): render reads css's box3 style
+
+Sheets are read in box3 mode (`page_sheets`: `ua_sheet3()`, then each page sheet by css's
+`parse_b3w`, spec `mk_sheet`), style attributes by `parse_inline_b3`, and each element's style is
+`computed_box3` under its parent's box3 style (`el_frame`; the root's parent `initial_box3`).
+`Frame.b` is the box3 style's `base`, so everything read before reads the same fields
+(`bstyle_of`, `ext_of`, `transform`). New in the item list:
+
+- `display: flex` / `inline-flex` (css 5 / 6) → boxes 12 / 13 (`tdisp`);
+- `ext3` (= `ext_of` plus the frame's flex properties; used for every element where `ext_of` was):
+  `flex-direction`, `flex-wrap` as they are; `justify-content` (`jc_of`: normal, flex-start,
+  start, left, stretch → flex-start; flex-end, end, right → flex-end; center; space-between,
+  -around, -evenly), `align-items` / `align-self` (`ai_of`: normal, stretch, auto → stretch;
+  flex-start, start, self-start → flex-start; flex-end, end, self-end → flex-end; center;
+  baseline; `align-self: auto` → 0), `align-content` (`ac_of`: normal, stretch → stretch;
+  flex-start, start, baseline → flex-start; flex-end, end → flex-end; center; space-*),
+  `flex-grow`, `flex-shrink` (hundredths, at most 10^6), `flex-basis` (`basis_of`: px, %,
+  content → boxes kind 3, auto and math lengths → auto), `order` (`ord_of`: ±10^6), `row-gap`,
+  `column-gap` (px, %; normal → 0);
+- `border-spacing` (horizontal; css's `deco.spacing_h`) for tables instead of the fixed 2 px,
+  0 with `border-collapse: collapse`; the UA sheet gains `table{border-spacing:2px}` (Chrome's
+  default) so default tables keep 2 px.
+
+Not done from item 1 (css computes them; boxes has nowhere to put them): `calc()`/`min()`/`max()`
+lengths (css Len kinds 14-16 are sent as auto: boxes' `Len` holds one px or % value), separate
+vertical border-spacing (boxes has one spacing), `caption-side: bottom` (boxes places captions
+above), `aspect-ratio`, `object-fit` (boxes' `Img` has neither), `text-overflow: ellipsis`.
+`box-sizing` and min/max-width/height were already mapped by css's `to_boxes` and honoured by
+boxes (blocks, inline-blocks, floats, absolute boxes, cells, and now flex items).
+
+**Corpus** (`corpus/25-flex-nav.html` … `32-flex-minmax.html`): a nav bar with `space-between`
+and a gapped link row, a holy-grail layout with `flex: 1` and stretched columns, a wrapping card
+grid with `gap`, content centred on both axes with `space-around`/`space-evenly` rows, a column
+with a sticky footer, nested flex with row-reverse and `order`, a form laid out with flex, min/max
+clamping in grow and shrink. Compared with headless Chrome (`file://` pages, network blocked,
+contact sheet in the wave's scratch directory): positions and sizes agree up to font widths
+(Chrome's default sans is narrower than DejaVu Sans), including grow shares, wrapping, gaps,
+stretch, centring, the sticky footer, `order` and the min/max cases. Differences: an empty text
+`input` is 4 px tall here (no strut for an empty control, as in normal flow since wave 56).
+
+Proved: `ext3`, `jc_of`, `ai_of`, `ac_of`, `basis_of`, `ord_of`, `fr3`, `b3_of`, `tdisp`, each ≡
+its spec; `items ≡ specs.items_w` with the box3 cascade (`items-el_frame-returns`, rewritten as a
+chain through `env_k`, `computed_box3`, `fr3`); `ua_sheet3`'s `ensures` and `whole`
+(`page-ua_sheet3-returns*`). The index theorems (`tagged`, `shown`, `covered`) are kept and
+proved as before: boxes' `text`/`words` cover flex containers (boxes' README, wave 65).
+
+Restated meaning (wording unchanged): `page_sheets`' `result ≡ specs.page_sheets …` now means
+the box3 reading (`ua_s3`, `mk_sheet w t = record { rules = parse_b3w w t }`; wave 63: `ua_s`,
+`parse_bw`); `items`' `result ≡ specs.items_w …` now cascades with `computed_box3` (wave 63:
+`computed_box`). `ua_sheet` is unchanged (`parse_bw`, `ua_s`), but `ua_text` gained the
+`table{border-spacing:2px}` rule.
 
 ## Proved (code ≡ spec, and theorems about the spec)
 
@@ -239,7 +294,7 @@ Theorem wording, wave 59 → wave 63:
   "the text items' bytes in document order" (that is false there: a table's caption is read
   first, an absolute box's text after its run). Not done: `rowspan`,
   `border-collapse`, `table-layout: fixed`, negative margins (still mapped to 0), `<col>`
-  widths, `border-spacing` from css (css lacks it; tables get 2 px), the `button` element's
+  widths, vertical `border-spacing` (wave 65: the horizontal one is read), the `button` element's
   content is laid out as ordinary inline content inside its UA border (not as a control).
 - Anything about pixels beyond boxes' theorems (placement, coverage); that the UA sheet matches a
   browser's; `@import` addresses are fetched by the caller (relative to the sheet) and only one
@@ -288,7 +343,7 @@ P6 PPM as tall as the page (at most 8192 px); it prints title, height, item coun
 
 1. Floats: done in wave 53 (boxes); a floated `img` needs an `Img` item with an `Ext` (or render
    wrapping it in a floated box).
-2. Flex (most current site headers, toolbars and cards).
+2. Flex: done in wave 65 (boxes' mode 2, css's box3 style).
 3. Inline-block and inline box decoration (buttons, form controls, badges, link backgrounds).
 4. Tables as grids (data tables, many older sites' whole layout).
 5. Positioning (absolute/fixed/sticky headers, overlays) and z-order.

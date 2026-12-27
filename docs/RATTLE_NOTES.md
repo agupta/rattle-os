@@ -2658,3 +2658,32 @@ From `image` on the display:
 - **Don't wrap `tools/rbuild` in `timeout`**: killing the client leaves the remote build in an
   unknown state. Run it in the background with its output redirected to a file, and poll the
   file.
+
+## Wave 65 (`flex`: flexbox in boxes, render on css's box3 style)
+
+- **A long spec pipeline in one code function overruns `grind_qf`'s step limit** even with
+  `only`: split the code along the spec's abbrevs (`fe_1` → `fe_2` → … → `fe_9`, each with
+  `ensures { result ≡ specs.fe_k … }`), make the outer spec `unfoldable pub`, and prove its
+  returns by hand: `known.fe_1.ensures.value ∙ ap (λ z. fe_1 … z) (…)`. Lemmas about the
+  unfoldable function need `unfolding NAME` under their signature.
+- **A for-loop inside an `if` gets the name `loop-x-then-rev`** and wants a measure like a while
+  loop; moving the loop into a helper function (`m_rev`) gives an ordinary `loop-x`.
+- **A parameter the loop does not touch is not in `now`**: use `now.args.lo`. `&mut` parameters
+  are `now.x.old` (current) and `now.args.x.old` (initial).
+- **Name collisions with other spec modules are silent at the call site**: a code function
+  `inc` whose spec was `specs.inc` resolved to another module's `inc` (Flow) and failed later.
+  Give new spec functions a prefix (`finc`, `fro_step`, `flp_go`).
+- **`simp` with a call's `ensures` can expand an `abbrev` record constructor** (`fr3 r e =
+  record { b = r.base; … }`) together with a large callee spec (`computed_box3`) and then fail
+  on `refl`; `rw (…) refl` with the same equations kept the terms folded. Split such a goal into
+  `let` steps, one per call, and chain them with `ap (λ b. fr3 b e)`.
+- **A list theorem is easiest on an index-free recursive spec**: the final clamp written as
+  `cm (x ∷ r) t j = fclamp … (get_or t j 0) ∷ cm r t (finc j)` (code: push in a loop, invariant
+  `now.out ++ cm now.x-iterator now.t.now now.j ≡ cm now.xs.now now.t.now 0`) made
+  `clamped xs (cm xs t j) ≡ true` a two-line induction (`grind (ih)`); the earlier `foldl` of
+  `set` at an index had no such proof.
+- **Random-page cross-checks fill a small tmpfs**: an 800 × 1000 PPM is 2.4 MB; delete each one
+  that matches (boxes' `model/check.py` now does).
+- **A property not proved can still be tested exhaustively on the model**: boxes'
+  `model/props.py` asserts the flex theorems on every container of the random pages (no binary
+  needed), with the premise written on the result.
