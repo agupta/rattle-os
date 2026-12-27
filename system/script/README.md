@@ -74,8 +74,10 @@ double x, `RThrow(m)` throws an `Error` with message
 
 For event handlers the embedder keeps the `Engine`: it runs the top level with `run_main`, takes
 a handler with `global` (or from a host function's arguments: a closure is a `Value::VRef`),
-and later calls it with `call`, within the budgets left (`add_steps` gives more steps). There is
-no garbage collector, so a value the host keeps stays valid for the engine's life.
+and later calls it with `call`, within the budgets left (`add_steps` gives more steps). The
+engine collects garbage only when the embedder asks (`Engine::collect`, wave 71, which takes
+the values the host keeps as extra roots) or runs it through `run_collected`/`run_scripts`, so
+without such a call a value the host keeps stays valid for the engine's life.
 
 Host objects (added in wave 26, for `dom`): `Value::VHost(k)` with `k ≥ HOST_OBJ` is an object
 the host interprets. Reading a property of one is `Host::call(HOST_GET, [o, key])`, writing one is
@@ -885,6 +887,73 @@ than undefined and null, which keep the TypeError.
 (`src/methods.rt`, `src/extras.rt`; UNSPECIFIED, `specs.lib_array`); with them every method of
 ES2023's `Array.prototype` exists. Tested by `corpus/arrays_wave71.js` against node.
 
+### Wave 71: garbage collection, out of heap
+
+**API (additions).** `Engine::collect(&mut self, extra: &[Value]) -> usize`: a collection, with
+`extra` the values the embedder holds that may be reachable from nothing else (a handler it
+keeps, a promise it will settle); the result is the heap units given back. `run_collected(limits,
+source, stress, off) -> (Outcome, Vec<u8>, usize)`: `run` with `console.log` (`Console`) and a
+collection before each top-level statement and each round of the microtask drain when the use
+passes a threshold (a quarter of the limit, then twice what the last collection left, at least an
+eighth of the limit), every time with `stress`, never with `off`; the third result is the heap's
+high-water mark. `GcState` holds that schedule. `run_scripts` collects before each script and each
+drain the same way. The demo runs programs through `run_collected` (a first line `//@heap`
+prints the high-water mark on standard error; `//@heap nogc`, `//@heap stress`).
+`heap::free_cell`, `eval::program_start`, `eval::drain_step` support these.
+
+**The collector** (`src/gc.rt`). Roots (`specs.gc_roots`): the global scope (cell 0: every global
+variable, the global object, the built-ins and the prelude's hidden globals), every value of the
+microtask queue (functions, arguments, cut handlers), the unhandled rejections, the error
+prototypes, the expandos of host objects, the host prototype, and `extra`. A cell's references
+are its slots (`specs.slot`: a scope's parent and variables, an object's property values, an
+array's elements, a closure's scope, a bound function's target, `this` and arguments, an
+instance's prototype, a constructor's scope); an array's expando (an entry of `hexp` keyed by
+the array's cell) is reached through the array. The mark is a work list (not proved complete);
+then the closure check (`closed`, proved: `specs.Closed`) confirms every root is marked and every
+slot and expando of a marked cell points to a marked cell; if it fails nothing is freed. The
+sweep makes every unmarked cell `CFun(0, 0)` and lowers `used` by its size (`heap::free_cell`).
+Collections run only where nothing but the roots can hold a cell: between top-level statements
+(each is `run_list` of one statement after `program_start`, the same steps `program_rest`
+takes) and between microtask jobs, never inside the evaluator, so no evaluator spec changed.
+
+**Proved.** `gc::collect`'s `kept` (and `Engine::collect`'s, the same clause):
+
+    (c : ℕ) → specs.Reach st.old (specs.gc_roots st.old extra) c
+        → specs.cell_at st.new c ≡ specs.cell_at st.old c
+
+with `Reach` an inductive relation (`specs/Gc.antt`: a root; a slot of a reachable cell; the
+expando of a reachable array), plus `cells` (no cell moves: the cell count is unchanged) and
+`spent`. The proof: `proofs/Gc.antt` `reach-marked` (closed marks hold every reachable cell, by
+induction on `Reach`), `slot-past`, `collect-kept`, and the hand answers
+`gc-collect-returns-clause-kept` and `heap-free_cell-returns-clause-other`. Every earlier
+theorem is unchanged, `Agrees` included: collections are outside every function with a `sem`
+clause. Not proved: that unreachable cells are the only ones freed is true by construction
+(only unmarked cells are freed) but the mark is not proved to be the least closed set, so a
+collection may keep garbage (it never does in the tests); that the program after a collection
+behaves as before (that the semantics reads only reachable cells) is tested, not proved: every
+corpus program runs with a collection before every top-level statement and every job
+(`run_console` uses `run_collected` with `stress`) and must print what node prints.
+
+**Out of heap.** Running out of heap inside a `try` block that has a catch clause throws a
+RangeError ("out of heap", made at the start and kept in the hidden global `A_H_OOM`,
+`specs.oom_error`) instead of ending the run (`specs.heap_catch`; `try_stmt` restated, old wording
+"after_try (L.stmt st env b)": a halt was never caught). Without a catch clause, or outside any
+`try`, it is still `Outcome::OutOfHeap`. Departures: no collection runs at that point (the
+evaluator's frames hold cells no root reaches), so the handler runs with the heap still nearly
+full and may itself run out; `finally` blocks between the failing allocation and the catch do
+not run; the same error object is thrown each time.
+
+**Heap high-water marks** (`//@heap` with the demo's 64 Mi-unit heap): the corpus programs never
+reach the first threshold (largest 34 709 units, `library.js`), so their marks are unchanged by
+the collector; see the wave's report for marks with `stress` and for the allocation benchmarks.
+
+**Not established.** Cells are not reused: a freed cell keeps one unit and its slot in
+`St::cells`, so a program that allocates without end still runs out, later (an allocation that
+reuses a slot would change `specs.alloc`, which every evaluator spec is built on). Strings are
+never freed. dom does not collect yet: it holds script values (listeners, timers, pending
+fetches) that it would have to pass as `extra` (or keep reachable from the global scope), which is
+a change to dom left for a later wave.
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
@@ -1097,7 +1166,10 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
 - Running out of steps, heap or depth ends the run (`OutOfSteps`, `OutOfHeap`, `TooDeep`): it is
   not an exception, `catch` does not see it and `finally` does not run. ECMAScript has no budgets
   (node throws a catchable RangeError for a too-deep stack).
-- There is no garbage collector: the heap budget bounds everything allocated during a run.
+- There is no garbage collector inside the evaluator: collections run only at the points
+  wave 71 lists (between top-level statements and microtask jobs in `run_collected`, between
+  scripts and drains in `run_scripts`, and when the embedder calls `Engine::collect`); a freed
+  cell keeps one heap unit (its slot), cells are never reused, and strings are never freed.
 - `console.log` (the demo's host) prints a primitive as ECMAScript's ToString does and any object
   as `[object]` (node's util.inspect prints its contents).
 

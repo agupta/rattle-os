@@ -5,12 +5,13 @@
 //! `Uncaught NAME: MESSAGE` (exit status 1), a syntax error as `SyntaxError at BYTE: CODE`
 //! (exit status 1), and a budget running out as `out of steps`, `out of heap` or `too deep`
 //! (exit status 3). Status 2 means an I/O error. A source with lines `//@script` is several
-//! scripts of one page (`script::run_scripts`).
+//! scripts of one page (`script::run_scripts`). Since wave 71 it collects garbage between
+//! top-level statements and between microtask jobs (`script::run_collected`).
 //!
 //! The budgets: 100 000 000 steps, 64 Mi heap units, depth 8000 (about 3.2 MiB of machine stack:
 //! each unit of depth takes at most about 400 bytes; Linux gives the main thread 8 MiB).
 
-use script::{run, run_scripts, Console, Limits, Outcome};
+use script::{run_collected, run_scripts, Limits, Outcome};
 use std::io;
 
 const INPUT: u32 = 0;
@@ -33,6 +34,12 @@ fn decimal(n: usize) -> Vec<u8> {
     let mut digits = Vec::new();
     script::push_decimal(&mut digits, n);
     digits
+}
+
+/// Whether the source starts with these bytes.
+#[total]
+fn starts(s: &[u8], p: &[u8]) -> bool {
+    p.len() <= s.len() && s[..p.len()] == p[..]
 }
 
 /// Whether the source holds a line `//@script`.
@@ -72,10 +79,24 @@ fn main() -> u8
         let out = run_scripts(limits, source.as_slice());
         return if write(OUTPUT, out.as_slice()) { 0 } else { 2 };
     }
-    let names: [&[u8]; 1] = [b"console.log"];
-    let (outcome, console) = run(limits, source.as_slice(), Console { out: Vec::new() }, &names);
-    if !write(OUTPUT, console.out.as_slice()) {
+    // (Wave 71) With collections between top-level statements and microtask jobs; a first
+    // line `//@heap` reports the heap's high-water mark on standard error (`//@heap nogc`: with
+    // no collections; `//@heap stress`: a collection at every point).
+    let stats = starts(source.as_slice(), b"//@heap");
+    let off = starts(source.as_slice(), b"//@heap nogc");
+    let stress = starts(source.as_slice(), b"//@heap stress");
+    let (outcome, out, high) = run_collected(limits, source.as_slice(), stress, off);
+    if !write(OUTPUT, out.as_slice()) {
         return 2;
+    }
+    if stats {
+        let mut line = Vec::new();
+        line.extend_from_slice(b"heap high-water mark: ");
+        line.extend_from_slice(decimal(high).as_slice());
+        line.push(10);
+        if !write(ERROR, line.as_slice()) {
+            return 2;
+        }
     }
     let mut message = Vec::new();
     let status = match outcome {
