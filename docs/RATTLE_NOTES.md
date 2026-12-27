@@ -2779,3 +2779,15 @@ From `image` on the display:
 - **Headless Chrome for reference pictures without the network**: `--proxy-server=127.0.0.1:9
   --host-resolver-rules="MAP * ~NOTFOUND" --disable-background-networking
   --disable-component-update` with `file://` pages and a scratch `--user-data-dir`.
+- **In a `given` record, invariants and measures see arguments differently**: a slice argument
+  is `length now.t.now` in `loop-x` but `length now.t` in `loop-x-measure` (the measure gets
+  values, the invariant references); the checker says "`.now` projects from a record, but this
+  has type `ListOf`" when it is the wrong way round. A function whose loops are all `for` loops
+  over slices with no goals needs no record at all (an empty `record { }` does not type-check).
+- **css's `computed_text3` gives a text property only when its value is one word** (`x3long`
+  takes one word; `box-shadow: 0 4px 12px …` comes back empty): a consumer has to read the
+  winning declaration's text itself (render's `text_fallback`). And css composites translucent
+  colours over 0x101418, so alpha must be recovered from the text if it matters.
+- **Several mutations in one build hide each other at different stages**: a broken lemma fails
+  `contracts` and stops the build before the code's theorems are checked; run lemma mutations
+  apart from code mutations.
