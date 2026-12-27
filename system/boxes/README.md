@@ -578,6 +578,59 @@ repeats (as `repeat`), border images, `mix-blend-mode`, filters. Opacity is appl
 (an element's children each fade alone, so overlapping children show through each other; CSS
 fades the group).
 
+## Wave 72 (hn): what changed
+
+**Fixed-width table columns keep their width.** In the automatic table layout, when the table is
+wider than its columns' preferred widths, the room left over used to be shared by every column in
+proportion to its preferred width, so a cell with `width: 24px` (Hacker News' logo cell) grew
+with the rest. Now a column holding a cell of one column with a px `width` (`t_fixed`, a 0/1
+vector) keeps its preferred width and only the other columns share the room (in proportion to
+their preferred widths, `dsumw` their sum), as Chrome and Firefox do; when every column is
+px-wide (`dsumw` 0) the room is shared as before (`dcol`, `dsumw`, `dcols`, `dist_n`,
+`distribute`, `tc_sums`, `tc_mms` in `specs/Compose.antt` gained the `cfix` and `sw`
+arguments). Proved: `t_fixed`, `dsumw`, `dcol`, `dcols`, `distribute` ≡ their specs, and
+`distribute`'s `fills` clause (`distribute-covers` in `lemmas/Table.antt`, restated with `cfix`:
+the widths still sum to at least the inner width whenever the least widths fit) — its proof
+uses only the final fix-up (`dist_fix`), so the new sharing did not touch it. Tested:
+`w56_distribute` gained a px column beside an auto one (`[20, 75, 25]` for 120 px) and an
+all-px case (shared as before). The Python model (`model/model.py`'s `distribute` and `table`)
+does the same.
+
+**A text decoration runs under the spaces of its run.** The painter drew each word's underline
+(or line-through, overline) across the word only, so a multi-word link looked like several. Now
+after each word it also draws the lines across the gap to the next word when that word is on the
+same line (same top, height, layer), has the same lines and colour, and comes from the same text
+item or the same decorated inline element, and the gap is at most a line height
+(`src/gap.rt`, `gap_frag`); the result is one unbroken line per run of a line. Two separately
+underlined elements with a plain space between them keep their gap (the space is not theirs).
+Proved: nothing new about where the lines go; `display_list`'s `inside` (every operation inside
+the surface) and `paint_list`'s `pixels` hold as before (the gap lines go through `deco_ops` and
+`push_op` like every other line). Tested: `wave72_underline_spans_spaces` (one 40 px underline
+under "ab cd" in the console font; 32 px for two underlined elements with a plain space
+between), and the model's painter does the same (`model/check.py`).
+
+Mutation check (`tools/rbuild run //boxes:boxes.dev -- --only compose`, then reverted and
+touched): `dcol` (code only) gives a px column its share of the room too: fails in
+`compose-dcol` (≡ `specs.dcol`).
+`gap_frag` (test-only, nothing is proved about it) returning None for every gap: `tools/rbuild
+test //boxes:boxes_test` fails in `wave72_underline_spans_spaces`.
+
+Restated (wording): `distribute`'s `ensures result ≡ specs.distribute cmin.now cmax.now
+cfix.now inner` and its `fills` clause now carry `cfix`; `display_list`'s `inside` is unchanged.
+
+## Wave 74 (integrate): waves 70 and 72 together
+
+Both waves added `src/deco.rt`: paint's decorated painter keeps that name, and hn's `gap_frag`
+is now `src/gap.rt` (unchanged). The gap lines are drawn in `dl_x`, after every word, whichever
+way the word was painted (`frag_ops`, or `deco::frag_x` for an image's decoration, an opacity or an
+ellipsis). `display_list`/`paint` and `display_list_x`/`paint_x` both build their lists through
+`dl_x`, so both get them. In a block whose text overflows with an ellipsis, a gap's lines are cut
+at the ellipsis' right edge (the clip's right side becomes the ellipsis position), as the word's
+own lines are cut where the ellipsis starts. No theorem's wording changed: `inside` of
+`display_list`/`display_list_x`/`dl_x` holds as before, because the gap lines go through
+`deco_ops` and `push_op`. The model (`model/model.py`) draws the gaps on the undecorated path
+only; it has no ellipsis.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is

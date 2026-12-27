@@ -150,9 +150,74 @@ fn is_digit(c: u8) -> bool
     48 <= c && c <= 57
 }
 
-/// StringToNumber (`float::parse`).
+/// StringToNumber (`float::parse`); (wave 71) through `parse_bits`.
 pub fn str_number(s: &[u8]) -> Value {
-    Value::VNum(float::parse(s).bits)
+    Value::VNum(parse_bits(s))
+}
+
+/// (Wave 71) `float::parse(s).bits`, with a fast path: `float::parse` takes about a millisecond
+/// for any text, so a plain decimal literal (digits, an optional fraction, an optional exponent;
+/// no sign, no white space) of at most 15 digits m with decimal exponent e, |e| ≤ 19, is m × 10^e
+/// or m / 10^-e in one float operation: m and 10^|e| are doubles exactly (m < 10^15 < 2^53, and
+/// 10^19 = 2^19 × 5^19 with 5^19 < 2^53), so the one rounding of `mul`/`div` is the correctly
+/// rounded value `parse` gives (Clinger's fast path). Not proved: `str_number` and
+/// `lex::number` have no contract on the value; the corpus compares with node. Anything else goes to
+/// `float::parse`. Used for number literals (`lex::number`) and ToNumber of strings.
+pub fn parse_bits(s: &[u8]) -> u64 {
+    // phase 0: integer digits; 1: fraction digits; 2: after `e`; 3: after the exponent's sign
+    // or a digit of it.
+    let mut phase: u8 = 0;
+    let mut m: u64 = 0;
+    let mut nd: u64 = 0;
+    let mut fl: u64 = 0;
+    let mut ex: u64 = 0;
+    let mut eneg = false;
+    let mut ed: u64 = 0;
+    let mut ok = s.len() > 0;
+    for &c in s {
+        let dig = 48 <= c && c <= 57;
+        if !ok {
+        } else if phase <= 1 && dig {
+            if nd < 15 {
+                m = m.saturating_mul(10).saturating_add((c - 48) as u64);
+            }
+            nd = nd.saturating_add(1);
+            if phase == 1 {
+                fl = fl.saturating_add(1);
+            }
+        } else if phase == 0 && c == 46 {
+            phase = 1;
+        } else if phase <= 1 && (c == 101 || c == 69) && nd > 0 {
+            phase = 2;
+        } else if phase == 2 && (c == 43 || c == 45) {
+            eneg = c == 45;
+            phase = 3;
+        } else if phase >= 2 && dig {
+            if ed < 4 {
+                ex = ex.saturating_mul(10).saturating_add((c - 48) as u64);
+            }
+            ed = ed.saturating_add(1);
+            phase = 3;
+        } else {
+            ok = false;
+        }
+    }
+    if ok && nd > 0 && nd <= 15 && (phase <= 1 || ed > 0) && ed <= 4 {
+        // e = ±ex - fl, as a sign and magnitude.
+        let (up, k) = if eneg { (false, ex.saturating_add(fl)) } else if ex >= fl { (true, ex - fl) } else { (false, fl - ex) };
+        if k <= 19 {
+            let mut p: u64 = 1;
+            let mut i: u64 = 0;
+            while i < k {
+                p = p.saturating_mul(10);
+                i += 1;
+            }
+            let mf = float::from_u64(m);
+            let pf = float::from_u64(p);
+            return if up { float::mul(mf, pf).bits } else { float::div(mf, pf).bits };
+        }
+    }
+    float::parse(s).bits
 }
 
 /// The text of a value (ToString), with arrays joined by commas (nested arrays to depth d);
@@ -912,6 +977,7 @@ fn native_member(ns: usize, k: &[u8]) -> Value
         if bytes_eq(k, b"isSealed") { return Value::VNative(N_ISSEALED); }
         if bytes_eq(k, b"isExtensible") { return Value::VNative(N_ISEXTENSIBLE); }
         if bytes_eq(k, b"fromEntries") { return Value::VNative(N_FROMENTRIES); }
+        if bytes_eq(k, b"is") { return Value::VNative(N_OBJECT_IS); }
     } else if ns == N_ARRAY {
         if bytes_eq(k, b"isArray") { return Value::VNative(N_ISARRAY); }
         if bytes_eq(k, b"from") { return Value::VNative(N_ARRAY_FROM); }
@@ -974,6 +1040,7 @@ pub fn string_member<H: Host>(st: &St<H>, k: &[u8]) -> Value
     if bytes_eq(k, str_of(st, A_TRIMLEFT)) { return Value::VNative(M_STR + A_TRIMLEFT); }
     if bytes_eq(k, str_of(st, A_TRIMRIGHT)) { return Value::VNative(M_STR + A_TRIMRIGHT); }
     if bytes_eq(k, str_of(st, A_LOCALECOMPARE)) { return Value::VNative(M_STR + A_LOCALECOMPARE); }
+    if bytes_eq(k, str_of(st, A_NORMALIZE)) { return Value::VNative(M_STR + A_NORMALIZE); }
     Value::VUndef
 }
 
@@ -1015,6 +1082,10 @@ pub fn array_member<H: Host>(st: &St<H>, k: &[u8]) -> Value
     if bytes_eq(k, str_of(st, A_TOSORTED)) { return Value::VNative(M_ARR + A_TOSORTED); }
     if bytes_eq(k, str_of(st, A_TOREVERSED)) { return Value::VNative(M_ARR + A_TOREVERSED); }
     if bytes_eq(k, str_of(st, A_WITH)) { return Value::VNative(M_ARR + A_WITH); }
+    if bytes_eq(k, str_of(st, A_COPYWITHIN)) { return Value::VNative(M_ARR + A_COPYWITHIN); }
+    if bytes_eq(k, str_of(st, A_REDUCERIGHT)) { return Value::VNative(M_ARR + A_REDUCERIGHT); }
+    if bytes_eq(k, str_of(st, A_TOSPLICED)) { return Value::VNative(M_ARR + A_TOSPLICED); }
+    if bytes_eq(k, str_of(st, A_TOLOCALESTRING)) { return Value::VNative(M_ARR + A_TOLOCALESTRING); }
     Value::VUndef
 }
 
@@ -1359,7 +1430,10 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
                 }
                 return match index_of_key(k) {
                     Some(i) => Done::DNormal(elem_at(st, c, i)),
-                    None => Done::DNormal(or_object(st, k, array_member(st, k))),
+                    None => {
+                        let dflt = or_object(st, k, array_member(st, k));
+                        Done::DNormal(ax_value(st, c, k, dflt))
+                    }
                 };
             }
             if kd == K_OBJ {
@@ -1374,7 +1448,7 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
             if kd == K_BOUND {
                 return Done::DNormal(or_object(st, k, function_member(st, k)));
             }
-            Done::DNormal(Value::VUndef)
+            Done::DNormal(scope_get(st, c, k))
         }
         Value::VNative(ns) => Done::DNormal(native_get(st, ns, k)),
         Value::VHost(h) => {
@@ -1529,6 +1603,137 @@ fn length_put<H: Host>(st: &mut St<H>, c: usize, val: Value) -> Done
 }
 
 /// `v[key] = val`.
+/// (Wave 71) Whether n is among ns (`specs.in_names`).
+fn in_names(n: usize, ns: &[usize]) -> bool
+    ensures { result ≡ specs.in_names n ns.now }
+{
+    for &m in ns {
+        if n == m {
+            return true;
+        }
+    }
+    false
+}
+
+/// (Wave 71) Property k of the global scope c as the global object (`specs.scope_get`).
+fn scope_get<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> Value
+    ensures { result ≡ specs.scope_get st.now c k.now }
+{
+    match bind_named(st, c, k) {
+        Some(i) => {
+            let b = bind_at(st, c, i);
+            if b.ready && !in_names(b.name, st.lexs.as_slice()) { b.val } else { Value::VUndef }
+        }
+        None => Value::VUndef,
+    }
+}
+
+/// (Wave 71) Writes property k of the global scope c (`specs.named_put`).
+fn named_put<H: Host>(st: &mut St<H>, c: usize, k: &[u8], v: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.named_put st.old c k.now v }
+{
+    match bind_named(st, c, k) {
+        Some(i) => {
+            let b = bind_at(st, c, i);
+            if b.konst {
+                return type_error(st, A_M_READ_ONLY);
+            }
+            set_bind(st, c, i, Bind { name: b.name, val: v, konst: false, ready: true });
+            Done::DNormal(v)
+        }
+        None => {
+            let n = match intern_name(st, k) {
+                Some(n) => n,
+                None => return Done::DHalt(H_HEAP),
+            };
+            if add_bind(st, c, Bind { name: n, val: v, konst: false, ready: true }) {
+                Done::DNormal(v)
+            } else {
+                Done::DHalt(H_HEAP)
+            }
+        }
+    }
+}
+
+/// (Wave 71) The expando object of array c (`specs.ax_find`).
+pub fn ax_find<H: Host>(st: &St<H>, c: usize) -> Option<usize>
+    ensures { result ≡ specs.ax_find st.now.hexp c }
+{
+    for &e in st.hexp.as_slice() {
+        if e.0 == c {
+            return Some(e.1);
+        }
+    }
+    None
+}
+
+/// (Wave 71) Array c's named property k, else v (`specs.ax_value`).
+fn ax_value<H: Host>(st: &St<H>, c: usize, k: &[u8], v: Value) -> Value
+    ensures { result ≡ specs.ax_value st.now c k.now v }
+{
+    match ax_find(st, c) {
+        Some(e) => match prop_in(st, e, k) {
+            Some(i) => prop_at(st, e, i).val,
+            None => v,
+        },
+        None => v,
+    }
+}
+
+/// (Wave 71) Whether array c has named property k (`specs.ax_has`).
+fn ax_has<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> bool
+    ensures { result ≡ specs.ax_has st.now c k.now }
+{
+    match ax_find(st, c) {
+        Some(e) => match prop_in(st, e, k) {
+            Some(_) => true,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// (Wave 71) Writes named property k of array c to its expando object (`specs.ax_put`).
+fn ax_put<H: Host>(st: &mut St<H>, c: usize, k: &[u8], v: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.ax_put st.old c k.now v }
+{
+    let mut kb: Vec<u8> = Vec::new();
+    copy_into(&mut kb, k);
+    let s = match new_str(st, kb) {
+        Some(s) => s,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let e = match ax_find(st, c) {
+        Some(e) => e,
+        None => match alloc(st, Cell::CObj(Vec::new())) {
+            Some(e) => {
+                st.hexp.push((c, e));
+                e
+            }
+            None => return Done::DHalt(H_HEAP),
+        },
+    };
+    let why = put_refusal(st, e, str_of(st, s));
+    if why != 0 {
+        return type_error(st, why);
+    }
+    if set_prop(st, e, s, v) { Done::DNormal(v) } else { Done::DHalt(H_HEAP) }
+}
+
+/// (Wave 71) A write to the global object by the key's text (`specs.scope_put`).
+fn scope_put<H: Host>(st: &mut St<H>, c: usize, key: Value, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.scope_put d st.old c key v }
+{
+    let k = match to_text(st, key, d) {
+        Ok(k) => k,
+        Err(h) => return Done::DHalt(h),
+    };
+    named_put(st, c, k.as_slice(), v)
+}
+
 pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.put_key d st.old v key val }
@@ -1541,25 +1746,31 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
     };
     let kd = kind(st, c);
     if kd == K_ARR {
-        let idx = match key {
-            Value::VNum(b) => num_index(b),
-            _ => {
-                let k = match to_text(st, key, d) {
-                    Ok(k) => k,
-                    Err(h) => return Done::DHalt(h),
+        match key {
+            Value::VNum(b) => {
+                return match num_index(b) {
+                    Some(i) => put_index(st, c, i, val),
+                    None => type_error(st, A_M_UNSUPPORTED),
                 };
-                if bytes_eq(k.as_slice(), b"length") {
-                    return length_put(st, c, val);
-                }
-                index_of_key(k.as_slice())
             }
+            _ => {}
+        }
+        let k = match to_text(st, key, d) {
+            Ok(k) => k,
+            Err(h) => return Done::DHalt(h),
         };
-        return match idx {
+        if bytes_eq(k.as_slice(), b"length") {
+            return length_put(st, c, val);
+        }
+        return match index_of_key(k.as_slice()) {
             Some(i) => put_index(st, c, i, val),
-            None => type_error(st, A_M_UNSUPPORTED),
+            None => ax_put(st, c, k.as_slice(), val),
         };
     }
     if kd != K_OBJ && kd != K_FUN {
+        if kd == K_SCOPE {
+            return scope_put(st, c, key, val, d);
+        }
         return type_error(st, A_M_UNSUPPORTED);
     }
     let s = match key {
@@ -1651,12 +1862,18 @@ pub fn has_key<H: Host>(st: &mut St<H>, key: Value, v: Value, d: usize) -> Done
             return Done::DNormal(Value::VBool(true));
         }
         return match index_of_key(k.as_slice()) {
-            Some(i) => Done::DNormal(Value::VBool(i < count(st, c))),
-            None => Done::DNormal(Value::VBool(false)),
+            Some(i) => Done::DNormal(Value::VBool(i < count(st, c) || ax_has(st, c, k.as_slice()))),
+            None => Done::DNormal(Value::VBool(ax_has(st, c, k.as_slice()))),
         };
     }
     if kd == K_OBJ {
         return match obj_lookup(st, c, k.as_slice()) {
+            Some(_) => Done::DNormal(Value::VBool(true)),
+            None => Done::DNormal(Value::VBool(false)),
+        };
+    }
+    if kd == K_SCOPE {
+        return match bind_named(st, c, k.as_slice()) {
             Some(_) => Done::DNormal(Value::VBool(true)),
             None => Done::DNormal(Value::VBool(false)),
         };

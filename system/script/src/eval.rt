@@ -113,17 +113,72 @@ pub fn ev_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, d: us
     }
 }
 
-/// The value of variable `name`.
+/// The value of variable `name` (wave 71: a name bound nowhere is the host global object's
+/// property, if there is one, `specs.read_found`).
 fn read_var<H: Host>(st: &mut St<H>, env: usize, name: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
-    ensures sem { (st.new, result) ≡ specs.read_var st.old env name }
+    ensures sem { (st.new, result) ≡ specs.read_var H-Host.answer st.old env name }
 {
     match lookup(st, env, name) {
-        None => reference_error(st, A_M_NOT_DEFINED),
+        None => {
+            if is_hobj(gobj(st)) {
+                let mut args = Vec::new();
+                args.push(gobj(st));
+                args.push(Value::VStr(name));
+                let reply = st.host.call(HOST_GET, args.as_slice(), st.strs.as_slice());
+                if is_free(&reply) {
+                    return free_ident(st, st.hproto, name);
+                }
+                return reply_done(st, reply);
+            }
+            not_defined(st, name)
+        }
         Some((c, i)) => {
             let b = bind_at(st, c, i);
             if b.ready { Done::DNormal(b.val) } else { reference_error(st, A_M_TDZ) }
         }
+    }
+}
+
+/// (Wave 71) A name bound nowhere and free on the host's global object: the host prototype's
+/// property of that name, else a ReferenceError (`specs.free_ident`).
+fn free_ident<H: Host>(st: &mut St<H>, pv: Value, name: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.free_ident st.old pv name }
+{
+    match pv {
+        Value::VRef(p) => {
+            let k = crate::builtins::bytes_of(st, name);
+            match obj_lookup(st, p, k.as_slice()) {
+                Some(v) => Done::DNormal(v),
+                None => not_defined(st, name),
+            }
+        }
+        _ => not_defined(st, name),
+    }
+}
+
+/// (Wave 71) A ReferenceError "x is not defined" (`specs.not_defined`).
+fn not_defined<H: Host>(st: &mut St<H>, name: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.not_defined st.old name }
+{
+    let mut m = crate::builtins::bytes_of(st, name);
+    m.push(32);
+    copy_into(&mut m, str_of(st, A_M_NOT_DEFINED));
+    match new_str(st, m) {
+        Some(s) => throw_error(st, A_REFERENCEERROR, s),
+        None => Done::DHalt(H_HEAP),
+    }
+}
+
+/// (Wave 71) Whether code in scope env is strict (`specs.strict_at`).
+fn strict_at<H: Host>(st: &St<H>, env: usize) -> bool
+    ensures { result ≡ specs.strict_at st.now env }
+{
+    match lookup(st, env, A_H_STRICT) {
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -233,24 +288,30 @@ fn object_lit<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usi
                     return Done::DHalt(H_HEAP);
                 }
             }
-            Node::PropC(ke, e) => {
-                let kv = match ev_expr(st, p, env, ke, d) {
-                    Done::DNormal(v) => v,
-                    other => return other,
-                };
-                let v = match ev_expr(st, p, env, e, d) {
-                    Done::DNormal(v) => v,
-                    other => return other,
-                };
-                match put_key(st, Value::VRef(c), kv, v, d) {
-                    Done::DNormal(_) => {}
-                    other => return other,
-                }
-            }
+            Node::PropC(ke, e) => match prop_c(st, p, env, c, ke, e, d) {
+                Done::DNormal(_) => {}
+                other => return other,
+            },
             _ => {}
         }
     }
     Done::DNormal(Value::VRef(c))
+}
+
+/// A computed property `[ke]: e` of object c (`specs.prop_c`).
+fn prop_c<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, ke: usize, e: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.prop_c (specs.ev H-Host.answer p.now d) st.old env c ke e) }
+{
+    let kv = match ev_expr(st, p, env, ke, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let v = match ev_expr(st, p, env, e, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    put_key(st, Value::VRef(c), kv, v, d)
 }
 
 /// A closure of function node e in scope env. A named function expression also gets a scope
@@ -283,10 +344,23 @@ fn unary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, x: usize, 
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.unary (specs.ev H-Host.answer p.now d) st.old env op x) }
 {
+    if op == KW_DELETE + 100 {
+        return Done::DNormal(Value::VBool(unbound(st, p, env, x)));
+    }
     if op == KW_TYPEOF + 100 {
         match node(p, x) {
             Node::Ident(a) => match lookup(st, env, a) {
-                None => return Done::DNormal(Value::VStr(A_UNDEFINED)),
+                None => {
+                    if is_hobj(gobj(st)) {
+                        // (Wave 71) Maybe a property of the host's global object (UNSPECIFIED).
+                        return match read_var(st, env, a) {
+                            Done::DNormal(v) => Done::DNormal(Value::VStr(type_of(st, v))),
+                            Done::DThrow(_) => Done::DNormal(Value::VStr(A_UNDEFINED)),
+                            other => other,
+                        };
+                    }
+                    return Done::DNormal(Value::VStr(A_UNDEFINED));
+                }
                 Some(_) => {}
             },
             _ => {}
@@ -318,6 +392,19 @@ fn unary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, x: usize, 
     Done::DNormal(num_unary(op, n))
 }
 
+/// (Wave 71) Whether node x is a name bound nowhere (`specs.unbound_in`).
+fn unbound<H: Host>(st: &St<H>, p: &Program, env: usize, x: usize) -> bool
+    ensures { result ≡ specs.unbound_in st.now env (specs.node_at p.now x) }
+{
+    match node(p, x) {
+        Node::Ident(a) => match lookup(st, env, a) {
+            None => true,
+            Some(_) => false,
+        },
+        _ => false,
+    }
+}
+
 /// `-n`, `~n`, or n itself (`+`), for a number n.
 fn num_unary(op: usize, n: Value) -> Value
     ensures { result ≡ specs.num_unary op n }
@@ -339,7 +426,13 @@ fn place<H: Host>(st: &mut St<H>, p: &Program, env: usize, t: usize, d: usize) -
     match node(p, t) {
         Node::Ident(a) => match lookup(st, env, a) {
             Some((c, i)) => Ok(Place::PVar(c, i)),
-            None => Err(reference_error(st, A_M_NOT_DEFINED)),
+            None => {
+                if strict_at(st, env) {
+                    return Err(not_defined(st, a));
+                }
+                // (Wave 71) Sloppy code: the global object's property.
+                Ok(Place::PKey(gobj(st), Value::VStr(a)))
+            }
         },
         Node::Member(o, k) => match ev_expr(st, p, env, o, d) {
             Done::DNormal(v) => Ok(Place::PKey(v, Value::VStr(k))),
@@ -449,12 +542,50 @@ fn free_get<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.free_get d st.old o k }
 {
+    if is_gobj(st, o) {
+        return global_free(st, k, d);
+    }
     match hx_find(st, hobj_key(o)) {
         Some(c) => get_key(st, Value::VRef(c), k, d),
         None => match st.hproto {
             Value::VRef(p) => get_key(st, Value::VRef(p), k, d),
             _ => Done::DNormal(Value::VUndef),
         },
+    }
+}
+
+/// (Wave 71) The global object (`specs.gobj`): the value of the global scope's hidden first
+/// variable.
+pub fn gobj<H: Host>(st: &St<H>) -> Value
+    ensures { result ≡ specs.gobj st.now }
+{
+    let b = bind_at(st, 0, 0);
+    if b.name == A_H_GOBJ { b.val } else { Value::VRef(0) }
+}
+
+/// (Wave 71) Whether o is the host's global object (`specs.is_gobj`).
+fn is_gobj<H: Host>(st: &St<H>, o: Value) -> bool
+    ensures { result ≡ specs.is_gobj st.now o }
+{
+    is_hobj(o) && is_hobj(gobj(st)) && hobj_key(o) == hobj_key(gobj(st))
+}
+
+/// (Wave 71) A free name of the host's global object: the global variable, else the host
+/// prototype's property (`specs.global_free`).
+fn global_free<H: Host>(st: &mut St<H>, k: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.global_free d st.old k }
+{
+    let v = match get_key(st, Value::VRef(0), k, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    match v {
+        Value::VUndef => match st.hproto {
+            Value::VRef(p) => get_key(st, Value::VRef(p), k, d),
+            _ => Done::DNormal(Value::VUndef),
+        },
+        _ => Done::DNormal(v),
     }
 }
 
@@ -480,6 +611,9 @@ fn free_put<H: Host>(st: &mut St<H>, o: Value, k: Value, v: Value, d: usize) -> 
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.free_put d st.old o k v }
 {
+    if is_gobj(st, o) {
+        return put_key(st, Value::VRef(0), k, v, d);
+    }
     match hx_find(st, hobj_key(o)) {
         Some(c) => put_key(st, Value::VRef(c), k, v, d),
         None => {
@@ -1243,11 +1377,15 @@ fn array_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args:
 {
     let c = match this {
         Value::VRef(c) => c,
-        _ => return type_error(st, A_M_NOT_FUNCTION),
+        Value::VUndef => return type_error(st, A_M_NOT_FUNCTION),
+        Value::VNull => return type_error(st, A_M_NOT_FUNCTION),
+        _ => return like_call(st, p, this, a, args, d),
     };
     if kind(st, c) != K_ARR {
-        return type_error(st, A_M_NOT_FUNCTION);
+        return like_call(st, p, this, a, args, d);
     }
+    // (Wave 71) `toLocaleString` is `toString` (UNSPECIFIED: `lib_array`).
+    let a = if a == A_TOLOCALESTRING { A_TOSTRING } else { a };
     if (a == A_JOIN || a == A_TOSTRING) && (crate::prim::user_prim(st, this) || crate::prim::user_prim(st, arg(args.as_slice(), 0))) {
         // (Wave 57) Elements or a separator with script methods (UNSPECIFIED: `join_hook`).
         return crate::prim::hooked_join(st, p, c, args, d);
@@ -1285,9 +1423,112 @@ fn array_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args:
         if a == A_TOREVERSED || a == A_WITH {
             return crate::extras::array_copy(st, c, a, args.as_slice(), d);
         }
+        // (Wave 71) `reduceRight`, `toSpliced` (`src/extras.rt`).
+        if a == A_REDUCERIGHT {
+            return crate::extras::reduce_right(st, p, c, args.as_slice(), d);
+        }
+        if a == A_TOSPLICED {
+            let vs = elems_of(st, c);
+            return match alloc(st, Cell::CArr(vs)) {
+                Some(c2) => match crate::methods::array_lib(st, c2, A_SPLICE, args.as_slice(), d) {
+                    Done::DNormal(_) => Done::DNormal(Value::VRef(c2)),
+                    other => other,
+                },
+                None => Done::DHalt(H_HEAP),
+            };
+        }
         return crate::methods::array_lib(st, c, a, args.as_slice(), d);
     }
     call_method(st, p, this, a, args, d)
+}
+
+/// (Wave 71) An array method called with `this` an array-like (an object with `length`, a
+/// string, …; ES2023's methods are generic): `this[0]` … `this[length - 1]` are copied to a new
+/// array, the method is called on that (with one depth unit less), and for the methods that
+/// change their array the result is written back (each element, elements past the new length
+/// deleted, then `length`); a method that returns its array returns `this`. UNSPECIFIED in the
+/// semantics (`specs.array_call` of a value that is not an array). Holes read as undefined.
+fn like_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    let lv = match get_bytes(st, this, b"length") {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let n = match crate::builtins::integer(st, lv, d) {
+        Ok(x) => if x > 0 { x as u64 as usize } else { 0 },
+        Err(e) => return e,
+    };
+    if n > st.limit.saturating_sub(st.used) {
+        return Done::DHalt(H_HEAP);
+    }
+    let mut vals: Vec<Value> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        if !tick(st) {
+            return Done::DHalt(H_STEPS);
+        }
+        let mut k: Vec<u8> = Vec::new();
+        push_decimal(&mut k, i);
+        let v = match get_bytes(st, this, k.as_slice()) {
+            Done::DNormal(v) => v,
+            other => return other,
+        };
+        vals.push(v);
+        i += 1;
+    }
+    let c = match alloc(st, Cell::CArr(vals)) {
+        Some(c) => c,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let r = match array_call(st, p, Value::VRef(c), a, args, d - 1) {
+        Done::DNormal(r) => r,
+        other => return other,
+    };
+    let changes = a == A_PUSH || a == A_POP || a == A_SHIFT || a == A_UNSHIFT || a == A_SPLICE
+        || a == A_REVERSE || a == A_SORT || a == A_FILL || a == A_COPYWITHIN;
+    let is_obj = match this {
+        Value::VRef(_) => true,
+        _ => false,
+    };
+    if changes && is_obj {
+        let m = count(st, c);
+        let mut j: usize = 0;
+        while j < m {
+            if !tick(st) {
+                return Done::DHalt(H_STEPS);
+            }
+            let v = elem_at(st, c, j);
+            match put_key(st, this, crate::builtins::int(j), v, d) {
+                Done::DNormal(_) => {}
+                other => return other,
+            }
+            j += 1;
+        }
+        let mut q: usize = m;
+        while q < n {
+            if !tick(st) {
+                return Done::DHalt(H_STEPS);
+            }
+            match crate::library::delete_key(st, this, crate::builtins::int(q), d) {
+                Done::DNormal(_) => {}
+                other => return other,
+            }
+            q += 1;
+        }
+        match put_key(st, this, Value::VStr(A_LENGTH), crate::builtins::int(m), d) {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+    }
+    let same = match r {
+        Value::VRef(x) => x == c,
+        _ => false,
+    };
+    Done::DNormal(if same { this } else { r })
 }
 
 /// What `map`, `filter` or `forEach` keeps of element e whose callback gave r.
@@ -1543,8 +1784,47 @@ fn bind_this<H: Host>(st: &mut St<H>, sc: usize, this: Value)
     ensures sem { st.new ≡ specs.bind_this st.old sc this }
 {
     match bind_in(st, sc, A_THIS) {
-        Some(i) => set_bind(st, sc, i, Bind { name: A_THIS, val: this, konst: true, ready: true }),
+        Some(i) => {
+            let t = this_for(st, sc, this);
+            set_bind(st, sc, i, Bind { name: A_THIS, val: t, konst: true, ready: true })
+        }
         None => {}
+    }
+}
+
+/// (Wave 71) `this` in a call of a function with scope sc: the global object for undefined or
+/// null in a sloppy function (`specs.this_for`).
+fn this_for<H: Host>(st: &St<H>, sc: usize, this: Value) -> Value
+    ensures { result ≡ specs.this_for st.now sc this }
+{
+    if nullish_value(this) {
+        match bind_in(st, sc, A_H_STRICT) {
+            Some(_) => {}
+            None => return gobj(st),
+        }
+    }
+    this
+}
+
+/// (Wave 71) `arguments`: a new array of the call's arguments, if the function uses it
+/// (`specs.bind_arguments`).
+fn bind_arguments<H: Host>(st: &mut St<H>, sc: usize, args: &[Value]) -> bool
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (result, st.new) ≡ specs.bind_arguments st.old sc args.now }
+{
+    match bind_in(st, sc, A_ARGUMENTS) {
+        Some(i) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.extend_from_slice(args);
+            match alloc(st, Cell::CArr(vs)) {
+                Some(c) => {
+                    set_bind(st, sc, i, Bind { name: A_ARGUMENTS, val: Value::VRef(c), konst: false, ready: true });
+                    true
+                }
+                None => false,
+            }
+        }
+        None => true,
     }
 }
 
@@ -1565,6 +1845,9 @@ pub fn call_fun<H: Host>(st: &mut St<H>, p: &Program, fnode: usize, fenv: usize,
         return Done::DHalt(H_HEAP);
     }
     if !bind_vars(st, p, sc, vs, vn) {
+        return Done::DHalt(H_HEAP);
+    }
+    if !bind_arguments(st, sc, args.as_slice()) {
         return Done::DHalt(H_HEAP);
     }
     bind_this(st, sc, this);
@@ -1616,11 +1899,49 @@ fn program_rest<H: Host>(st: &mut St<H>, p: &Program, d: usize, bs: usize, bn: u
     if !bind_vars(st, p, 0, vs, vn) {
         return Done::DHalt(H_HEAP);
     }
+    let g = gobj(st);
+    bind_this(st, 0, g);
     match hoist(st, p, 0, bs, bn) {
         Done::DNormal(_) => {}
         other => return other,
     }
     run_list(st, p, 0, bs, bn, d)
+}
+
+/// (Wave 71) The start of `run_program` for a script (its declarations checked and noted, its
+/// `var` names, top-level `this`, its hoisted declarations), for the collecting runner
+/// (`run::run_collected`), which then runs the top-level statements `items(p, s, n)` one at a
+/// time (`run_list` of one statement, as `program_rest` runs them all) and may collect between
+/// them. `Ok((s, n))`, or the completion that ends the program early.
+pub fn program_start<H: Host>(st: &mut St<H>, p: &Program) -> Result<(usize, usize), Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let (bs, bn, vs, vn) = match node(p, p.root) {
+        Node::Func(_, _, _, bs, bn, vs, vn, _) => (bs, bn, vs, vn),
+        _ => return Err(Done::DNormal(Value::VUndef)),
+    };
+    match program_decls(st, p, bs, bn, vs, vn) {
+        Some(r) => return Err(r),
+        None => {}
+    }
+    if !bind_vars(st, p, 0, vs, vn) {
+        return Err(Done::DHalt(H_HEAP));
+    }
+    let g = gobj(st);
+    bind_this(st, 0, g);
+    match hoist(st, p, 0, bs, bn) {
+        Done::DNormal(_) => {}
+        other => return Err(other),
+    }
+    Ok((bs, bn))
+}
+
+/// (Wave 71) One round of the drain (`drain_round`), for the collecting runner, which may
+/// collect between rounds.
+pub fn drain_step<H: Host>(st: &mut St<H>, p: &Program, d: usize) -> Option<Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    drain_round(st, p, d)
 }
 
 /// A script's declarations (`specs.program_decls`): its lexical names, then its `var` and
@@ -2768,7 +3089,8 @@ fn try_stmt<H: Host>(st: &mut St<H>, p: &Program, env: usize, b: usize, prm: usi
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.try_stmt (specs.ev H-Host.answer p.now d) st.old env b prm h f) }
 {
-    let r = ev_stmt(st, p, env, b, d);
+    let r0 = ev_stmt(st, p, env, b, d);
+    let r = heap_catch(st, h, r0);
     if !not_halt(r) {
         return r;
     }
@@ -2777,6 +3099,26 @@ fn try_stmt<H: Host>(st: &mut St<H>, p: &Program, env: usize, b: usize, prm: usi
         return r2;
     }
     finally_part(st, p, env, f, r2, d)
+}
+
+/// (Wave 71) Running out of heap in a `try` block with a catch clause: the RangeError made at
+/// the start (`specs.heap_catch`) is thrown instead.
+fn heap_catch<H: Host>(st: &St<H>, h: usize, r: Done) -> Done
+    ensures { result ≡ specs.heap_catch st.now h r }
+{
+    match r {
+        Done::DHalt(x) => {
+            if x == H_HEAP && h != 0 {
+                match bind_in(st, 0, A_H_OOM) {
+                    Some(i) => Done::DThrow(bind_at(st, 0, i).val),
+                    None => r,
+                }
+            } else {
+                r
+            }
+        }
+        _ => r,
+    }
 }
 
 /// Whether a completion is not a halt (which nothing catches and `finally` does not run on).

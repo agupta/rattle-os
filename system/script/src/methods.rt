@@ -23,6 +23,7 @@ pub fn is_array_lib(a: usize) -> bool
         || a == A_FLAT || a == A_FLATMAP || a == A_LASTINDEXOF || a == A_AT || a == A_ENTRIES
         || a == A_KEYS || a == A_VALUES || a == A_FINDLAST || a == A_FINDLASTINDEX || a == A_TOSORTED
         || a == A_TOREVERSED || a == A_WITH
+        || a == A_COPYWITHIN || a == A_REDUCERIGHT || a == A_TOSPLICED || a == A_TOLOCALESTRING
 }
 
 /// Whether string method a is one of this module's.
@@ -31,7 +32,7 @@ pub fn is_string_lib(a: usize) -> bool
 {
     a == A_REPEAT || a == A_PADSTART || a == A_PADEND || a == A_LASTINDEXOF || a == A_TRIMSTART
         || a == A_TRIMEND || a == A_TRIMLEFT || a == A_TRIMRIGHT || a == A_AT || a == A_CODEPOINTAT
-        || a == A_LOCALECOMPARE
+        || a == A_LOCALECOMPARE || a == A_NORMALIZE
 }
 
 /// Whether a call of number method a on `this` is `toString(radix)` with a radix given.
@@ -163,6 +164,33 @@ pub fn array_lib<H: Host>(st: &mut St<H>, c: usize, a: usize, args: &[Value], d:
     }
     if a == A_SPLICE {
         return splice(st, c, vs, args, d);
+    }
+    if a == A_COPYWITHIN {
+        // (Wave 71) `copyWithin(target, start, end)`: the elements [start, end) copied to
+        // target, within the length.
+        let t = match index_arg(st, arg(args, 0), 0, d) {
+            Ok(n) => relative(n, len),
+            Err(e) => return e,
+        };
+        let s = match index_arg(st, arg(args, 1), 0, d) {
+            Ok(n) => relative(n, len),
+            Err(e) => return e,
+        };
+        let e = match index_arg(st, arg(args, 2), len_i64(len), d) {
+            Ok(n) => relative(n, len),
+            Err(e) => return e,
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(vs.as_slice());
+        let mut k: usize = 0;
+        while k < len && s.saturating_add(k) < e && t.saturating_add(k) < len {
+            let j = t.saturating_add(k);
+            if j < out.len() {
+                out[j] = val_at(vs.as_slice(), s.saturating_add(k));
+            }
+            k += 1;
+        }
+        return rewritten(st, c, out.as_slice(), Value::VRef(c));
     }
     if a == A_FILL {
         let s = match index_arg(st, arg(args, 1), 0, d) {
@@ -698,14 +726,29 @@ pub fn string_lib<H: Host>(st: &mut St<H>, s: usize, a: usize, args: &[Value], d
             Ok(t) => t,
             Err(e) => return e,
         };
-        let r = if bytes_lt(b.as_slice(), other.as_slice()) {
-            MINUS_ONE
-        } else if bytes_eq(b.as_slice(), other.as_slice()) {
-            0
-        } else {
-            float::from_u64(1).bits
-        };
+        let c = locale_order(b.as_slice(), other.as_slice());
+        let r = if c < 0 { MINUS_ONE } else if c == 0 { 0 } else { float::from_u64(1).bits };
         return Done::DNormal(Value::VNum(r));
+    }
+    if a == A_NORMALIZE {
+        let f = arg(args, 0);
+        let decompose = match f {
+            Value::VUndef => false,
+            _ => {
+                let t = match text(st, f, d) {
+                    Ok(t) => t,
+                    Err(e) => return e,
+                };
+                if bytes_eq(t.as_slice(), b"NFC") || bytes_eq(t.as_slice(), b"NFKC") {
+                    false
+                } else if bytes_eq(t.as_slice(), b"NFD") || bytes_eq(t.as_slice(), b"NFKD") {
+                    true
+                } else {
+                    return range_error(st);
+                }
+            }
+        };
+        return string(st, normalized(b.as_slice(), decompose));
     }
     let _ = find;
     type_error(st, A_M_NOT_FUNCTION)
@@ -881,3 +924,116 @@ pub fn num_radix<H: Host>(st: &mut St<H>, b: u64, args: &[Value], d: usize) -> D
     }
     string(st, out)
 }
+
+/// (Wave 71) `localeCompare`'s order, an approximation of ICU's root collation for ASCII: first
+/// by primary keys (white space and punctuation, then digits, then letters case-folded; other
+/// bytes after, by value), the shorter of two equal prefixes first; then lowercase before
+/// uppercase at the first letter that differs only in case. -1, 0 or 1.
+fn locale_order(a: &[u8], b: &[u8]) -> i64 {
+    let mut i = 0;
+    let mut tie: i64 = 0;
+    while i < a.len() && i < b.len() {
+        let x = primary(a[i]);
+        let y = primary(b[i]);
+        if x < y {
+            return -1;
+        }
+        if x > y {
+            return 1;
+        }
+        if tie == 0 && a[i] != b[i] {
+            tie = if a[i] > b[i] { -1 } else { 1 };
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    tie
+}
+
+/// The primary key of byte c (`locale_order`).
+fn primary(c: u8) -> u64 {
+    let v = c as u64;
+    if c >= 65 && c <= 90 {
+        return 2000 + (v + 32) * 2;
+    }
+    if c >= 97 && c <= 122 {
+        return 2000 + v * 2;
+    }
+    if c >= 48 && c <= 57 {
+        return 1000 + v;
+    }
+    if c >= 128 {
+        return 3000 + v;
+    }
+    v
+}
+
+/// (Wave 71) Latin-1 letters with a combining mark: entry i is base letter `BASES[i]` and the
+/// mark whose UTF-8 bytes are 0xCC `MARKS[i]` (grave, acute, circumflex, tilde, diaeresis, ring,
+/// cedilla), composed the letter whose UTF-8 bytes are 0xC3 `COMPOSED[i]`.
+const BASES: &[u8] = b"\x41\x45\x49\x4F\x55\x61\x65\x69\x6F\x75\x41\x45\x49\x4F\x55\x59\x61\x65\x69\x6F\x75\x79\x41\x45\x49\x4F\x55\x61\x65\x69\x6F\x75\x41\x4E\x4F\x61\x6E\x6F\x41\x45\x49\x4F\x55\x61\x65\x69\x6F\x75\x79\x41\x61\x43\x63";
+const MARKS: &[u8] = b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x81\x82\x82\x82\x82\x82\x82\x82\x82\x82\x82\x83\x83\x83\x83\x83\x83\x88\x88\x88\x88\x88\x88\x88\x88\x88\x88\x88\x8A\x8A\xA7\xA7";
+const COMPOSED: &[u8] = b"\x80\x88\x8C\x92\x99\xA0\xA8\xAC\xB2\xB9\x81\x89\x8D\x93\x9A\x9D\xA1\xA9\xAD\xB3\xBA\xBD\x82\x8A\x8E\x94\x9B\xA2\xAA\xAE\xB4\xBB\x83\x91\x95\xA3\xB1\xB5\x84\x8B\x8F\x96\x9C\xA4\xAB\xAF\xB6\xBC\xBF\x85\xA5\x87\xA7";
+
+/// The composed letter of base x and mark m, 0 if none.
+fn compose(x: u8, m: u8) -> u8 {
+    let mut i = 0;
+    while i < 64 && i < BASES.len() && i < MARKS.len() && i < COMPOSED.len() {
+        if BASES[i] == x && MARKS[i] == m {
+            return COMPOSED[i];
+        }
+        i += 1;
+    }
+    0
+}
+
+/// The base and mark of composed letter c, (0, 0) if c is not one.
+fn decompose(c: u8) -> (u8, u8) {
+    let mut i = 0;
+    while i < 64 && i < BASES.len() && i < MARKS.len() && i < COMPOSED.len() {
+        if COMPOSED[i] == c {
+            return (BASES[i], MARKS[i]);
+        }
+        i += 1;
+    }
+    (0, 0)
+}
+
+/// (Wave 71) `normalize`: NFC composes a Latin-1 letter and a following combining mark (grave,
+/// acute, circumflex, tilde, diaeresis, ring, cedilla) into the precomposed letter; NFD splits
+/// those letters. Other text is unchanged (NFKC and NFKD are taken as NFC and NFD).
+fn normalized(b: &[u8], split: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if split && c == 0xC3 && i + 1 < b.len() {
+            let (x, m) = decompose(b[i + 1]);
+            if x != 0 {
+                out.push(x);
+                out.push(0xCC);
+                out.push(m);
+                i += 2;
+                continue;
+            }
+        }
+        if !split && c < 128 && i + 2 < b.len() && b[i + 1] == 0xCC {
+            let y = compose(c, b[i + 2]);
+            if y != 0 {
+                out.push(0xC3);
+                out.push(y);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+

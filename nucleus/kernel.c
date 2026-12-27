@@ -1148,6 +1148,7 @@ void kmain(u32 *mbi) {
     devices_init();
     u8 pic[] = {0x11, 0x20, 4, 1, (u8)pic_mask, 0x11, 0x30, 2, 1, (u8)(pic_mask >> 8)};
     for (int i = 0; i < 10; i++) outb((i < 5 ? 0x20 : 0xA0) + (i % 5 != 0), pic[i]);  /* vectors 32, 48 */
+    while (inb(0x64) & 1) inb(0x60);  /* a late i8042 byte holds IRQ 1/12 high past the PIC's reset (nucleus/README.md) */
     outb(0x43, 0x34);                 /* PIT channel 0, rate generator, ~1 kHz */
     outb(0x40, 1193 & 0xFF);
     outb(0x40, 1193 >> 8);

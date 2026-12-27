@@ -234,7 +234,14 @@ function __mk(kind, type, bubbles, cancelable, a, b, c, d, e, f, g) {
 }
 // EventTarget, and the methods of nodes whose work is a dispatch (the engine's host prototype:
 // a node's, the document's and window's names the host does not have are read here).
+// (Wave 71) `document.currentScript`: the page's script running (`dom::run_script` sets
+// `__cur_script` to its index among the page's scripts, counted in `__next_script`), else null.
+var __next_script = 0, __cur_script = -1;
 var __ET = {
+  get currentScript() {
+    if (this !== document) { return undefined; }
+    return __cur_script >= 0 && __cur_script < document.scripts.length ? document.scripts[__cur_script] : null;
+  },
   // (Wave 57) Geometry: the layout the browser last gave (`__geo`), in page coordinates.
   getBoundingClientRect: function () { var r = __rect_of(this); return new DOMRect(r[0] - scrollX, r[1] - scrollY, r[2], r[3]); },
   getClientRects: function () { return [this.getBoundingClientRect()]; },

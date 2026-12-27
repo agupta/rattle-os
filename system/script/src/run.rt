@@ -4,7 +4,7 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::eval::{invoke, invoke_this, run_program, run_program_as, drain};
+use crate::eval::{invoke, invoke_this, run_program, run_program_as, drain, run_list, program_start, drain_step};
 use crate::parse::parse;
 use crate::prelude::PRELUDE;
 
@@ -249,6 +249,9 @@ fn prelude_name(b: &[u8]) -> bool {
     bytes_eq(b, b"Promise") || bytes_eq(b, b"queueMicrotask") || bytes_eq(b, b"Symbol")
         || bytes_eq(b, b"Map") || bytes_eq(b, b"Set") || bytes_eq(b, b"WeakMap") || bytes_eq(b, b"WeakSet")
         || bytes_eq(b, b"Date") || bytes_eq(b, b"structuredClone") || bytes_eq(b, b"AggregateError")
+        || bytes_eq(b, b"Reflect") || bytes_eq(b, b"Proxy") || bytes_eq(b, b"WeakRef")
+        || bytes_eq(b, b"FinalizationRegistry") || bytes_eq(b, b"Intl") || bytes_eq(b, b"JSON")
+        || bytes_eq(b, b"EvalError") || bytes_eq(b, b"eval") || bytes_eq(b, b"Function")
         || (b.len() >= 4 && b[0] == 0xEE && b[1] == 0x80 && b[2] == 0x80 && b[3] == 36)
 }
 
@@ -286,6 +289,11 @@ fn setup<H: Host>(st: &mut St<H>, program: &Program, names: &[&[u8]]) -> bool
         }
     }
     if alloc(st, Cell::CScope(0, Vec::new())).is_none() {
+        return false;
+    }
+    // (Wave 71) The global scope's first variable, hidden: the global object (`specs.gobj`),
+    // the global scope itself until the host gives its own.
+    if !global(st, A_H_GOBJ, Value::VRef(0)) {
         return false;
     }
     // (Wave 49) The error prototypes: `Error.prototype` (its prototype `Object.prototype`), then
@@ -326,26 +334,31 @@ fn setup<H: Host>(st: &mut St<H>, program: &Program, names: &[&[u8]]) -> bool
         (A_H_DELETE, Value::VNative(N_DELETE)), (A_H_ACC, Value::VNative(N_ACCESSOR)),
         (A_H_DEFM, Value::VNative(N_DEFM)), (A_PARSEFLOAT, Value::VNative(N_PARSEFLOAT)),
     ];
-    // (Wave 49) `globalThis`: an object with the built-in globals (not the script's own).
-    let mut ps: Vec<Entry> = Vec::new();
     for g in globals.iter() {
         if !global(st, g.0, g.1) {
             return false;
         }
-        let hidden = {
-            let t = str_of(st, g.0);
-            t.len() > 0 && t[0] == 0xEE
-        };
-        if !hidden {
-            ps.push(Entry { key: g.0, val: g.1, writable: true, enumerable: false, configurable: true });
-        }
     }
-    let gt = match alloc(st, Cell::CObj(ps)) {
-        Some(c) => c,
+    // (Wave 71) `globalThis`: the global object, the global scope as a value (its properties are
+    // the global variables, specs/Ops.antt `scope_get`; wave 49 had an object of the built-ins).
+    if !global(st, A_GLOBALTHIS, Value::VRef(0)) {
+        return false;
+    }
+    // (Wave 71) The RangeError that a `try` with a catch clause gets for running out of heap
+    // (`specs.oom_error`), made now while there is room.
+    let mut mb = Vec::new();
+    mb.extend_from_slice(b"out of heap");
+    let m = match new_str(st, mb) {
+        Some(m) => m,
         None => return false,
     };
-    if !global(st, A_GLOBALTHIS, Value::VRef(gt)) {
-        return false;
+    match throw_error(st, A_RANGEERROR, m) {
+        Done::DThrow(v) => {
+            if !global(st, A_H_OOM, v) {
+                return false;
+            }
+        }
+        _ => return false,
     }
     let mut id = 0;
     for n in names {
@@ -661,6 +674,90 @@ impl<H: Host> Engine<H> {
         self.st.hproto = if ok { v } else { Value::VNull };
     }
 
+    /// (Wave 71) The host's object that is the global object (dom's `window`): its free names
+    /// (those the host answers `Reply::RFree` for) are the global variables, a name bound nowhere
+    /// is first asked of it (`HOST_GET`), and it is top-level `this` and a sloppy function's
+    /// `this` for undefined or null. A value that is not a host object makes the global scope
+    /// itself the global object again (`VRef(0)`, as at the start). The embedder binds `window`,
+    /// `self` and `globalThis` to it itself.
+    pub fn set_global_object(&mut self, v: Value)
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let g = if crate::eval::is_hobj(v) { v } else { Value::VRef(0) };
+        if bind_at(&self.st, 0, 0).name == A_H_GOBJ {
+            set_bind(&mut self.st, 0, 0, Bind { name: A_H_GOBJ, val: g, konst: false, ready: true });
+        }
+    }
+
+    /// (Wave 71) A garbage collection (`src/gc.rt`): every cell that no root reaches is emptied
+    /// and its heap units are given back (the units freed are the result). The roots
+    /// (`specs.gc_roots`) are the global scope, the microtask queue, the unhandled rejections,
+    /// the error prototypes, the host objects' expandos, the host prototype and `extra`: every
+    /// other value the embedder holds (a handler it keeps, a promise it will settle) must be in
+    /// `extra`, or reachable from a root, or it may be emptied. Call it only between entries,
+    /// never from a host function. `kept`: every cell reachable from the roots (`specs.Reach`)
+    /// has the same contents after it. Cells are not moved or reused; strings stay.
+    pub fn collect(&mut self, extra: &[Value]) -> usize
+        ensures kept { (c : ℕ) → specs.Reach self.old.st (specs.gc_roots self.old.st extra.now) c → specs.cell_at self.new.st c ≡ specs.cell_at self.old.st c }
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        crate::gc::collect(&mut self.st, extra)
+    }
+
+    /// (Wave 71) `run_main` with collections (`gc_point`) before each top-level statement and
+    /// before each round of the drain: those are the places where nothing but the roots holds a
+    /// cell. For the collecting runner (`run_collected`).
+    fn main_collected(&mut self, g: &mut GcState) -> Outcome {
+        let (s, n) = match program_start(&mut self.st, &self.program) {
+            Ok(x) => x,
+            Err(r) => {
+                let o = outcome(&mut self.st, r);
+                return self.finish_collected(o, g);
+            }
+        };
+        let mut k: usize = 0;
+        while k < n {
+            gc_point(self, g);
+            match run_list(&mut self.st, &self.program, 0, s.saturating_add(k), 1, self.depth) {
+                Done::DNormal(_) => {}
+                other => {
+                    let o = outcome(&mut self.st, other);
+                    return self.finish_collected(o, g);
+                }
+            }
+            k += 1;
+        }
+        self.finish_collected(Outcome::Finished, g)
+    }
+
+    /// `finish` with the drain of `drain_collected`.
+    fn finish_collected(&mut self, o: Outcome, g: &mut GcState) -> Outcome {
+        match o {
+            Outcome::Finished => self.drain_collected(g),
+            Outcome::Uncaught(t) => {
+                let _ = self.drain_collected(g);
+                Outcome::Uncaught(t)
+            }
+            other => other,
+        }
+    }
+
+    /// `run_jobs` with a collection point before each round.
+    fn drain_collected(&mut self, g: &mut GcState) -> Outcome {
+        let mut fuel = self.st.steps;
+        'rounds: loop {
+            gc_point(self, g);
+            match drain_step(&mut self.st, &self.program, self.depth) {
+                Some(x) => return outcome(&mut self.st, x),
+                None => {}
+            }
+            if fuel == 0 {
+                return outcome(&mut self.st, Done::DHalt(H_STEPS));
+            }
+            fuel -= 1;
+        }
+    }
+
     /// (Wave 57) A host-to-engine call: function value f (a closure, bound function, built-in
     /// or method value the host kept) called with `this` and arguments, without the drain (as
     /// `enter_call`; the embedder then calls `run_jobs`). The result is the call's completion:
@@ -858,6 +955,66 @@ fn relocate(n: Node, no: usize, lo: usize, map: &[usize]) -> Node {
     }
 }
 
+/// (Wave 71) When the collecting runners collect: `next` is the use (in heap units) at which the
+/// next collection runs, `high` the highest use seen (the heap's high-water mark), `stress`
+/// collects at every point (for tests), `off` never.
+#[derive(Drop)]
+pub struct GcState {
+    pub next: usize,
+    pub high: usize,
+    pub stress: bool,
+    pub off: bool,
+    pub runs: usize,
+}
+
+impl GcState {
+    /// Collections when the use passes a quarter of the limit, then twice what the last one
+    /// left (at least an eighth of the limit).
+    pub fn new(limit: usize, stress: bool, off: bool) -> GcState {
+        GcState { next: limit / 4, high: 0, stress, off, runs: 0 }
+    }
+}
+
+/// A collection point: notes the use, and collects (with no extra roots) when it is due.
+fn gc_point<H: Host>(e: &mut Engine<H>, g: &mut GcState) {
+    if e.st.used > g.high {
+        g.high = e.st.used;
+    }
+    if g.off {
+        return;
+    }
+    if g.stress || e.st.used >= g.next {
+        let _ = e.collect(&[]);
+        g.runs = g.runs.saturating_add(1);
+        let live = e.st.used;
+        let floor = e.st.limit / 8;
+        let twice = live.saturating_mul(2);
+        g.next = if twice > floor { twice } else { floor };
+    }
+}
+
+/// (Wave 71) `run` with `console.log` as host function 0 (`Console`) and collections between
+/// top-level statements and between microtask jobs (`GcState`): the outcome, what it printed,
+/// and the heap's high-water mark (the highest `used` seen at a collection point or at the end).
+/// With `off` it never collects (the mark is then the use at the end).
+pub fn run_collected(limits: Limits, source: &[u8], stress: bool, off: bool) -> (Outcome, Vec<u8>, usize) {
+    let names: [&[u8]; 1] = [b"console.log"];
+    let program = match parse(source) {
+        Ok(p) => p,
+        Err(e) => return (Outcome::Syntax(e), Vec::new(), 0),
+    };
+    let heap = limits.heap;
+    let (mut e, ok) = start(limits, program, Console { out: Vec::new() }, &names);
+    if !ok {
+        let used = e.st.used;
+        return (Outcome::OutOfHeap, e.st.host.out, used);
+    }
+    let mut g = GcState::new(heap, stress, off);
+    let o = e.main_collected(&mut g);
+    let high = if e.st.used > g.high { e.st.used } else { g.high };
+    (o, e.st.host.out, high)
+}
+
 /// (Wave 43) Runs a page's scripts in one engine, for tests and the demo: `source` holds the
 /// scripts separated by lines `//@script`, run one after another (`run_more`) with `console.log`
 /// as host function 0 (`Console`). The result is what they print, with a line `Uncaught TEXT`
@@ -878,13 +1035,14 @@ pub fn run_scripts(limits: Limits, source: &[u8]) -> Vec<u8> {
         v.extend_from_slice(b"out of heap\n");
         return v;
     }
+    let mut g = GcState::new(e.st.limit, false, false);
     let mut part: Vec<u8> = Vec::new();
     let mut line: Vec<u8> = Vec::new();
     for &b in source {
         line.push(b);
         if b == 10 {
             if line.as_slice() == b"//@script\n" as &[u8] {
-                if !script_part(&mut e, part.as_slice()) {
+                if !script_part(&mut e, part.as_slice(), &mut g) {
                     return e.st.host.out;
                 }
                 part = Vec::new();
@@ -897,12 +1055,14 @@ pub fn run_scripts(limits: Limits, source: &[u8]) -> Vec<u8> {
     if line.as_slice() != b"//@script" as &[u8] {
         part.extend_from_slice(line.as_slice());
     }
-    let _ = script_part(&mut e, part.as_slice());
+    let _ = script_part(&mut e, part.as_slice(), &mut g);
     e.st.host.out
 }
 
-/// One script of `run_scripts`: false if a budget ran out.
-fn script_part(e: &mut Engine<Console>, src: &[u8]) -> bool {
+/// One script of `run_scripts`: false if a budget ran out. (Wave 71) A collection may run before
+/// the script and before each drain (`gc_point`).
+fn script_part(e: &mut Engine<Console>, src: &[u8], g: &mut GcState) -> bool {
+    gc_point(e, g);
     let o = e.enter_script(src);
     if !report(e, &o) {
         return false;
@@ -913,6 +1073,7 @@ fn script_part(e: &mut Engine<Console>, src: &[u8]) -> bool {
     }
     // The microtask checkpoint: a job that throws is reported and the next one runs.
     for _ in 0..1048576usize {
+        gc_point(e, g);
         let j = e.run_jobs();
         if !report(e, &j) {
             return false;

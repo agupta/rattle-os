@@ -12,7 +12,7 @@
   qmp.py click SOCKET           QMP input-send-event: press and release the left button
   qmp.py dclick SOCKET          QMP input-send-event: a double click (two clicks 50 ms apart)
   qmp.py hmp SOCKET CMD...      QMP human-monitor-command, each CMD a monitor line (such as
-                                "mouse_move 0 0 1": the wheel turned one step)
+                                "mouse_move 0 0 1": the wheel turned one step), 0.3 s apart
   qmp.py wheel SOCKET DZ        QMP input-send-event: the wheel turned DZ steps (positive:
                                 down, towards the end of a page), one press and release each
   qmp.py dblclick SOCKET        (wave 67) two clicks of the left button, 0.1 s apart
@@ -50,8 +50,11 @@ def qmp(path, commands, pause=0.3):
                 break
             if "error" in r:
                 sys.exit("qmp.py: %s: %s" % (cmd["execute"], r["error"]))
-        if cmd["execute"] in ("send-key", "input-send-event"):
-            time.sleep(pause)                # past the hold time, so keys arrive in order
+        if cmd["execute"] in ("send-key", "input-send-event", "human-monitor-command"):
+            # past the hold time, so keys arrive in order; and (wave 74) so the guest drains the
+            # PS/2 mouse's 16-byte queue between monitor commands: QEMU drops a packet that does
+            # not fit (three wheel commands make 5 packets of 4 bytes)
+            time.sleep(pause)
     s.close()
 
 

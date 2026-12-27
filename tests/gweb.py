@@ -647,7 +647,8 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, edi
     """Dumps the screen and compares it with the frame composed from render_demo and the model:
     the scroll position and focused link from the browser's last frame line, the status line
     (unless given) the link under the pointer, else the focused link, else the help line. A
-    focused control is named (`focus`: its name); `typing` draws its caret."""
+    focused control is named (`focus`: its name); `typing` draws its caret (after the last word;
+    `"start"`: at the field's start, for an empty field)."""
     line = rig.last_frame()
     info = frame_info(line)
     if info is None:
@@ -683,7 +684,10 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, edi
         x1, y1 = max(c[0] + c[2] for c in fr), max(c[1] + c[3] for c in fr)
         if typing and y1 > y and y0 < y + vh:
             last = fr[-1]
-            f.view_fill(last[0] + last[2] + 1, last[1] - y, 2, last[3], 0x000000)
+            # (Wave 74) an empty field (one U+00A0, or its placeholder) has its caret at its
+            # start (`typing="start"`), else after its last word
+            cx = x0 if typing == "start" else last[0] + last[2] + 1
+            f.view_fill(cx, last[1] - y, 2, last[3], 0x000000)
     elif info[3] != "none":
         k = int(info[3])
         x0, y0, x1, y1 = numbered[k][1]
@@ -1082,6 +1086,9 @@ def interact(rig, server, tls, check):
     su = SITE + "/sel.html"
     check(load(rig, su), "loaded %s" % su)
     fr, joined_words = words_of("/sel.html")
+    # (Wave 74) render shows the empty field as one U+00A0 (a line high); that filler is not
+    # page text, so neither the selection nor its highlight takes it (gweb's page_words)
+    joined_words = joined_words.replace("\xc2\xa0", "")
     rig.move(1016, 758)
     rig.keys(["ctrl-a"])
     l = rig.wait(r"^gweb: selected 0\.\.\d+: ")
@@ -1237,8 +1244,8 @@ def interact(rig, server, tls, check):
     rig.move(1016, 758)
     rig.quiet(1.5)
     VARIANTS["/state.html?focus"] = sv(d=b" style=\"background:#d0f0d0\"")
-    check(check_dump(rig, "focus", "/state.html?focus", st, False, True, False, status=b"typing: Enter submit  Esc stop  Backspace erase", focus="n"),
-          "dump focus: the field focused by a click (input:focus, the ring; an empty field shows no caret)")
+    check(check_dump(rig, "focus", "/state.html?focus", st, False, True, False, status=b"typing: Enter submit  Esc stop  Backspace erase", focus="n", typing="start"),
+          "dump focus: the field focused by a click (input:focus, the ring; the empty field's caret at its start)")
     # :visited: the plain page (this origin) visited, then back; the https page (another origin)
     # was visited too but its link does not show it.
     rig.keys(["esc"])

@@ -74,8 +74,10 @@ double x, `RThrow(m)` throws an `Error` with message
 
 For event handlers the embedder keeps the `Engine`: it runs the top level with `run_main`, takes
 a handler with `global` (or from a host function's arguments: a closure is a `Value::VRef`),
-and later calls it with `call`, within the budgets left (`add_steps` gives more steps). There is
-no garbage collector, so a value the host keeps stays valid for the engine's life.
+and later calls it with `call`, within the budgets left (`add_steps` gives more steps). The
+engine collects garbage only when the embedder asks (`Engine::collect`, wave 71, which takes
+the values the host keeps as extra roots) or runs it through `run_collected`/`run_scripts`, so
+without such a call a value the host keeps stays valid for the engine's life.
 
 Host objects (added in wave 26, for `dom`): `Value::VHost(k)` with `k ≥ HOST_OBJ` is an object
 the host interprets. Reading a property of one is `Host::call(HOST_GET, [o, key])`, writing one is
@@ -276,9 +278,9 @@ function) and `yield`/`yield*` (in a generator),
 of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (class fields, `await` in the rest of an optional chain, `yield*` in an async
-generator (its call rejects with a TypeError), `with`, BigInt literals, class fields)
-is a syntax error
+Anything else (`await` in the rest of an optional chain, `yield*` in an async
+generator (its call rejects with a TypeError), `with`, BigInt literals; class fields since
+wave 71) is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
 (`E_DEEP`): 100 000 `(` give `E_DEEP`, never a crash.
@@ -659,7 +661,8 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   node (`attributes.js`). `for … in`, `Object.entries/values/assign`, object rest/spread and
   `JSON.stringify` skip non-enumerable properties and call getters (tested only;
   `JSON.stringify` also honours `toJSON(key)`); `delete` of a non-configurable property throws.
-  Every program behaves as strict: a refused write or delete throws in sloppy code too.
+  Every program behaves as strict: a refused write or delete throws in sloppy code too (still
+  so after wave 71, which added sloppy mode for unbound names and `this`).
 
 - **ToPrimitive through methods** (`src/prim.rt`): `specs.user_prim` says when converting a
   value would call a function of the script (an object whose `@@toPrimitive`, `valueOf` or
@@ -778,6 +781,238 @@ Mutation checks, wave 57 (each made the named function's check fail, then restor
 `user_prim` ignoring arrays (`prim-user_prim`), `free_get` answering undefined for an existing
 expando (`eval-free_get`), `call_done` calling with `this` undefined (`run-impl-Engine-H-call_done`).
 
+### Wave 71 (scriptweb): sloppy mode, the global object, grammar corners
+
+**API (additions).** `Engine::set_global_object(v)`: a host object that is the global object
+(dom's `window`: `dom/src/page.rt` `engine_for` calls it right after binding `window`). Any other
+value makes the global scope itself the global object again (the start). `A_ARGUMENTS`,
+`A_H_STRICT`, `A_H_GOBJ` (atoms 195-197).
+
+**The global object.** It is the value of the global scope's hidden first variable
+(`A_H_GOBJ`, `specs.gobj`): the global scope as a value, `VRef(0)`, until the host gives its own.
+The global scope is an object to scripts: `globalThis.x` reads variable x, `globalThis.y = 1`
+assigns y or makes a new global variable y, `"k" in globalThis` asks whether a variable k exists
+(`specs/Ops.antt` `scope_get`, `named_put`, `scope_put`, and `has_key`'s `K_SCOPE` case). With dom,
+`window`, `self` and `globalThis` are the host object `window` and its free names (those dom
+answers `RFree` for) are the global variables (`free_get`/`free_put` of the global object go to
+the global scope, `specs.global_free`); a name bound nowhere is first asked of the host
+(`HOST_GET` of `window`, so `innerWidth` and `location` read as globals) and then of the host
+prototype, and only then a ReferenceError. (St has no new field: an extra field of `St` made
+nav's `scripts_begin` proof fail, so the global object lives in the heap.)
+
+**Sloppy mode.** Code is sloppy unless a `"use strict"` directive starts the script or the
+function, or it is in a class body. In sloppy code assigning a name bound nowhere makes a global
+(`specs.place_of`: `PKey (gobj st) name`), and a function called with `this` undefined or null gets
+the global object (`specs.this_for`); in strict code the first throws "x is not defined" and the
+second keeps undefined. The parser marks a strict function with the hidden variable
+`A_H_STRICT` (`specs.strict_at` looks it up through the scopes). `arguments` is an array of the
+arguments, bound in every non-arrow function that uses it (`specs.bind_arguments`). Duplicate
+parameter names: the last wins (the earlier ones get hidden names). Legacy octal literals (`010`
+is 8, `08` and `019` are decimal) and escapes (`"\101"`, `"\0"`, `"\8"`). `delete name` is false
+for a variable and true for a name bound nowhere (`specs.unary`). ReferenceError messages carry
+the name ("x is not defined", `specs.not_defined`). `with` is still refused (a SyntaxError).
+
+**Grammar.** `for (x in a, b)` (the object is an Expression); regular expressions after a `}`
+that closes a block (`if (a) {} /re/.test(s)`; the lexer keeps a stack of which `{` opened a
+block and which an object literal, `opens_block`); HTML-like comments (`<!--` anywhere, `-->`
+at the start of a line) and a `#!` first line; names with `\uXXXX`/`\u{…}` escapes; class fields
+(`x = e;`, `x;`, static ones, private names `#x`, and since wave 49 static blocks): instance
+fields are set by a hidden function the constructor calls first (with a base: after
+`super(…)`, and at the end of an implicit constructor), static ones in order with the other
+static members; a private name `#x` is the hidden property name U+E000 `#x` (never enumerated).
+Already supported before this wave and now in the corpus: the comma operator everywhere, the
+ASI corners (restricted productions, `++`/`--` on the next line), labelled `continue`,
+`do … while (…)` without a semicolon, keywords as property names and accessor names, `async` as
+a name, `\u{…}` in strings, optional catch binding, `??=`, `||=`, `&&=`. `import(…)` and
+`import.meta` are refused with a SyntaxError ("not supported").
+
+**Proved / restated** (old wording in parentheses):
+- `read_var` (old: a name bound nowhere is a ReferenceError "is not defined" without the name):
+  with a host global object, the host's `HOST_GET` reply (`host_ident`), `RFree` falling back to
+  the host prototype (`free_ident`), else `not_defined` (the message with the name).
+- `place_of` of an unbound name (old: a ReferenceError): strict code throws `not_defined`,
+  sloppy code gives the global object's property.
+- `bind_this` (old: `this` as given): `this_for` (the global object for undefined/null in a
+  function without `A_H_STRICT`); `program_rest` binds top-level `this` to the global object
+  (old: undefined).
+- `call_body` binds `arguments` (`bind_arguments`, new).
+- `unary`: `delete name` (new); `typeof` of an unbound name with a host global object is
+  UNSPECIFIED (the code asks the host).
+- `free_get`/`free_put` (old: always the expando): the global object's go to the global scope.
+- `get_bytes`/`put_key`/`has_key` of the global scope (old: undefined / a TypeError / false):
+  its variables (`scope_get`, `scope_put`, `bind_named`).
+- `prop_go`'s computed-key case is `prop_c` (same meaning, its own function: the object
+  literal's proof was too big for the default tactic once the state grew).
+- `Agrees`, totality and the budget theorems are kept: the build checks them unchanged.
+
+**Only tested.** The corpus programs `sloppy_wave71`, `grammar_wave71` and `minified_wave71`
+(42 snippets of the shapes minifiers and bundlers emit), each against node; the lexer and parser
+changes (total, but not specified).
+
+**Departures (remaining).** Top-level code of a script is never strict (a `"use strict"` script
+makes its functions strict, not its top-level statements or top-level arrows); octal literals and
+duplicate parameters are accepted in strict code too; `this` is not boxed in sloppy calls
+(`f.call(5)` gives the number); a global made by a sloppy assignment is a variable, so `delete`
+gives false for it (ES: true); `arguments` is an unmapped array (`Array.isArray(arguments)` is
+true, assigning a parameter does not change it); `new.target` is not supported (a SyntaxError);
+computed field names (`[k] = v`) are refused; a field is set by assignment (a setter of the
+prototype runs; ES defines it); `#x in o` is not supported.
+
+### Wave 71: match results are arrays, array-likes, ES2023 arrays
+
+**Arrays with named properties.** An array may now have properties that are not indices
+(`a.foo = 1`, `"foo" in a`): they live in an expando object, an entry `(c, e)` of `St::hexp` with
+c the array's cell (host objects' keys are at least `HOST_OBJ`, so the two never meet;
+`specs/Ops.antt` `ax_find`, `ax_value`, `ax_has`, `ax_put`). `get_bytes`, `has_key` and `put_key`
+of an array consult it (restated: old wording "a named key of an array other than `length` reads
+undefined, writes are refused with 'not supported'"). Such properties are not enumerated by
+`for … in`/`Object.keys` and not printed by `JSON.stringify` (as in ES for `JSON`, unlike ES for
+`for … in`).
+
+**Match results.** `exec`, `match` (non-global) and each element of `matchAll` give a real array
+(`Array.isArray` is true, every array method works) with `index`, `input` and `groups` (an object
+of the named groups, or undefined) as named properties (`src/rx.rt` `match_result`; UNSPECIFIED in
+the spec, tested). `split` and global `match` already gave arrays.
+
+**Array-likes.** Every `Array.prototype` method may be called with any `this` but undefined and
+null (`Array.prototype.map.call("abc", f)`, `[].slice.call(arguments)`, `push.call(obj, …)`):
+`this[0..length)` is copied to a new array, the method runs on that, and the methods that change
+their array (`push`, `pop`, `shift`, `unshift`, `splice`, `reverse`, `sort`, `fill`, `copyWithin`)
+write the elements, delete those past the new length and set `length` back (`eval::like_call`).
+`specs.array_call` of a value that is not an array was a TypeError (old wording: "a method of
+arrays on `this`: a TypeError unless `this` is an array"); it is now UNSPECIFIED for values other
+than undefined and null, which keep the TypeError.
+
+**ES2023.** `copyWithin`, `reduceRight`, `toSpliced` and `toLocaleString` (as `toString`) are new
+(`src/methods.rt`, `src/extras.rt`; UNSPECIFIED, `specs.lib_array`); with them every method of
+ES2023's `Array.prototype` exists. Tested by `corpus/arrays_wave71.js` against node.
+
+### Wave 71: garbage collection, out of heap
+
+**API (additions).** `Engine::collect(&mut self, extra: &[Value]) -> usize`: a collection, with
+`extra` the values the embedder holds that may be reachable from nothing else (a handler it
+keeps, a promise it will settle); the result is the heap units given back. `run_collected(limits,
+source, stress, off) -> (Outcome, Vec<u8>, usize)`: `run` with `console.log` (`Console`) and a
+collection before each top-level statement and each round of the microtask drain when the use
+passes a threshold (a quarter of the limit, then twice what the last collection left, at least an
+eighth of the limit), every time with `stress`, never with `off`; the third result is the heap's
+high-water mark. `GcState` holds that schedule. `run_scripts` collects before each script and each
+drain the same way. The demo runs programs through `run_collected` (a first line `//@heap`
+prints the high-water mark on standard error; `//@heap nogc`, `//@heap stress`).
+`heap::free_cell`, `eval::program_start`, `eval::drain_step` support these.
+
+**The collector** (`src/gc.rt`). Roots (`specs.gc_roots`): the global scope (cell 0: every global
+variable, the global object, the built-ins and the prelude's hidden globals), every value of the
+microtask queue (functions, arguments, cut handlers), the unhandled rejections, the error
+prototypes, the expandos of host objects, the host prototype, and `extra`. A cell's references
+are its slots (`specs.slot`: a scope's parent and variables, an object's property values, an
+array's elements, a closure's scope, a bound function's target, `this` and arguments, an
+instance's prototype, a constructor's scope); an array's expando (an entry of `hexp` keyed by
+the array's cell) is reached through the array. The mark is a work list (not proved complete);
+then the closure check (`closed`, proved: `specs.Closed`) confirms every root is marked and every
+slot and expando of a marked cell points to a marked cell; if it fails nothing is freed. The
+sweep makes every unmarked cell `CFun(0, 0)` and lowers `used` by its size (`heap::free_cell`).
+Collections run only where nothing but the roots can hold a cell: between top-level statements
+(each is `run_list` of one statement after `program_start`, the same steps `program_rest`
+takes) and between microtask jobs, never inside the evaluator, so no evaluator spec changed.
+
+**Proved.** `gc::collect`'s `kept` (and `Engine::collect`'s, the same clause):
+
+    (c : ℕ) → specs.Reach st.old (specs.gc_roots st.old extra) c
+        → specs.cell_at st.new c ≡ specs.cell_at st.old c
+
+with `Reach` an inductive relation (`specs/Gc.antt`: a root; a slot of a reachable cell; the
+expando of a reachable array), plus `cells` (no cell moves: the cell count is unchanged) and
+`spent`. The proof: `proofs/Gc.antt` `reach-marked` (closed marks hold every reachable cell, by
+induction on `Reach`), `slot-past`, `collect-kept`, and the hand answers
+`gc-collect-returns-clause-kept` and `heap-free_cell-returns-clause-other`. Every earlier
+theorem is unchanged, `Agrees` included: collections are outside every function with a `sem`
+clause. Not proved: that unreachable cells are the only ones freed is true by construction
+(only unmarked cells are freed) but the mark is not proved to be the least closed set, so a
+collection may keep garbage (it never does in the tests); that the program after a collection
+behaves as before (that the semantics reads only reachable cells) is tested, not proved: every
+corpus program runs with a collection before every top-level statement and every job
+(`run_console` uses `run_collected` with `stress`) and must print what node prints.
+
+**Out of heap.** Running out of heap inside a `try` block that has a catch clause throws a
+RangeError ("out of heap", made at the start and kept in the hidden global `A_H_OOM`,
+`specs.oom_error`) instead of ending the run (`specs.heap_catch`; `try_stmt` restated, old wording
+"after_try (L.stmt st env b)": a halt was never caught). Without a catch clause, or outside any
+`try`, it is still `Outcome::OutOfHeap`. Departures: no collection runs at that point (the
+evaluator's frames hold cells no root reaches), so the handler runs with the heap still nearly
+full and may itself run out; `finally` blocks between the failing allocation and the catch do
+not run; the same error object is thrown each time.
+
+**Heap high-water marks** (`//@heap` with the demo's 64 Mi-unit heap): the corpus programs never
+reach the first threshold (largest 34 709 units, `library.js`), so their marks are unchanged by
+the collector; see the wave's report for marks with `stress` and for the allocation benchmarks.
+
+**Not established.** Cells are not reused: a freed cell keeps one unit and its slot in
+`St::cells`, so a program that allocates without end still runs out, later (an allocation that
+reuses a slot would change `specs.alloc`, which every evaluator spec is built on). Strings are
+never freed. dom does not collect yet: it holds script values (listeners, timers, pending
+fetches) that it would have to pass as `extra` (or keep reachable from the global scope), which is
+a change to dom left for a later wave.
+
+### Wave 71: the rest of the library holes (item 3)
+
+All of these are tested against node (`corpus/library_wave71.js`, `corpus/numbers_wave71.js`);
+none has a spec beyond the existing UNSPECIFIED ranges (`lib_string`, `N_FIRST_LIB2`..
+`N_LAST_LIB2`) and the prelude.
+
+- `Object.is` (native, SameValue). `Object.getOwnPropertyNames`/`getOwnPropertyDescriptors` and
+  `Object.setPrototypeOf` were already there.
+- `Reflect` (prelude): `apply`, `construct` (no `newTarget`), `defineProperty`,
+  `deleteProperty`, `get`, `getOwnPropertyDescriptor`, `getPrototypeOf`, `has`, `isExtensible`,
+  `ownKeys` (string keys only: `getOwnPropertyNames`), `preventExtensions`, `set` (no receiver),
+  `setPrototypeOf`; a TypeError for a non-object target.
+- `Proxy` (prelude), partial: of a function, a function that calls the `apply` trap; of an object
+  (or array), a new object with an accessor per own property the target has when the proxy is
+  made, calling the `get` and `set` traps. Not trapped: properties added later, `has`,
+  `deleteProperty`, `ownKeys`, `construct`, `defineProperty`; `p === target` is false and a
+  proxy of an array is not an array of the target's length. (A full Proxy needs the evaluator to
+  call traps on every property access: later.)
+- `WeakRef` and `FinalizationRegistry` (prelude): strong. `deref()` always gives the target, and
+  the cleanup callback never runs. `WeakMap`/`WeakSet` stay strong (as before).
+- `Intl` (prelude), en-US fixed formats: `NumberFormat` (`decimal`, `percent`, `currency` with `$`
+  for USD and the code otherwise, `minimumFractionDigits`, `maximumFractionDigits`,
+  `useGrouping`; rounding is `toFixed`'s), `DateTimeFormat` (`M/D/YYYY`, with `h:mm[:ss] AM` when
+  time fields are asked; always UTC; `resolvedOptions().timeZone` is "UTC"), `Collator`
+  (`localeCompare`), `PluralRules` (`one` for 1, else `other`). `Date.prototype.toLocaleString`,
+  `toLocaleDateString`, `toLocaleTimeString` use them.
+- `JSON.stringify` with a replacer function or key list and an indent; `JSON.parse` with a
+  reviver (prelude wrappers around the engine's JSON, which still does all the work when no such
+  argument is given). Since `JSON` names the prelude, a program that uses JSON loads it (about
+  3 000 heap units, under 10 ms after item 5).
+- `String.prototype.normalize` (native): NFC composes a Latin-1 letter and a following combining
+  grave, acute, circumflex, tilde, diaeresis, ring or cedilla into the precomposed letter; NFD
+  splits those; NFKC/NFKD are taken as NFC/NFD; anything else unchanged; a RangeError (the
+  engine's generic message) for another form.
+- `localeCompare` (native): an approximation of ICU's root collation for ASCII (white space and
+  punctuation, then digits, then letters case-folded; other bytes after by value; then lowercase
+  before uppercase). Not ICU: accented letters sort after `z`, and punctuation keeps byte order.
+- `BigInt` refused: a literal `10n` is a SyntaxError, and the global `BigInt` stays undefined (so
+  feature tests take their fallback; node has it).
+- `eval` and `Function` of a string are refused with an EvalError ("Code generation from strings
+  is not supported"), as a browser does under a CSP without `unsafe-eval`; `eval` of a
+  non-string gives it back, and `eval("this")` / `Function("return this")` (the global-object
+  idiom of bundlers) give the global object. Running new source from inside a script needs the
+  engine to add a program while evaluating one (programs are kept by `Engine`, outside `St`):
+  later. Direct eval's access to local scope is missing too.
+- `new` takes a member expression as the constructor (`new a.b.C()`, `new x[k]()`, `new (f())()`;
+  before, only a name: `new o.F()` was `(new o).F()`).
+- Speed (item 5): number texts with at most 15 digits and a small exponent are read with one
+  float operation (`ops::parse_bits`) instead of `float::parse` (about 1 ms each): number
+  literals, `Number("12")`, `+s`. Loading the prelude went from 0.37 s to under 10 ms; a page of
+  2 000 number literals from 2.4 s to under 10 ms. Not done: number-to-text (`"" + n`, about
+  0.1 ms each through `float::print`, which `specs.num_text` pins), slots or shapes.
+- Not done: class expressions (`var C = class {}`, `{ K: class {} }`) do not parse;
+  `Symbol.iterator` as a readable property of arrays, strings and `arguments`
+  (`[][Symbol.iterator]` is undefined; `for…of`, spread and destructuring of them work, as do
+  Map, Set, generators and objects with their own `[Symbol.iterator]`); built-in prototypes
+  (`Array.prototype`, `String.prototype`, …) still refuse new properties, so polyfills that add
+  to them throw.
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
@@ -847,7 +1082,7 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   not by a proved reduction.
 - Missing (listed, wave 49): `String.prototype.normalize`; BigInt (`1n` is a syntax error,
   there is no `BigInt`); `with` (a syntax error); `eval` (not defined: a ReferenceError);
-  `yield*` in an async generator; class fields. Specs of `toFixed`, `toPrecision`,
+  `yield*` in an async generator; class fields (since wave 71: only tested). Specs of `toFixed`, `toPrecision`,
   `toExponential` and of StringToNumber: number formatting and parsing stay tested only
   (`float::fixed` and `float::parse` have no spec in `//float`; `float::print` is proved
   `≡ specs.print_text`, and the engine's number-to-text is stated with `print_text`).
@@ -887,7 +1122,8 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   called before the `await`), and a function declared anywhere in it is hoisted to the region
   it is in, so it does not see a `let`/`const` declared after an `await` that comes before
   its declaration (a ReferenceError); `o.m(await x)` reads `o.m` after the arguments; the hidden
-  temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
+  temporaries are `var`s of the function; `arguments` is not available (as everywhere here;
+  since wave 71 it is, as an unmapped array).
   Since wave 43 `for … of`, spread and `yield*` run over a string's characters by
   code point (and since wave 49 so does array destructuring of anything but an array) (UTF-8 sequences; UNSPECIFIED in the spec, `iter_obj`). `Map`/`Set` iterators read entries by index,
   so deleting an entry already visited during iteration skips the next one; lookups take linear
@@ -942,7 +1178,8 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
 - `class` is sugar the parser expands (methods are defined, not enumerable, by the hidden
   `@defm`, wave 49), a class can be called without `new`, `extends` needs an identifier naming a
   constructor and the global `Object` not shadowed, the default derived constructor passes at
-  most 8 arguments to the base, statics are not inherited, and there are no fields, getters,
+  most 8 arguments to the base, statics are not inherited, and there are no fields (since
+  wave 71 there are), getters,
   setters (accessors since wave 34) or private names. Computed method names (wave 43:
   `[k]() {}`, `*[Symbol.iterator]() {}`, static too) are evaluated with the other members. `super(...)` and `super.m(...)` work only in
   a class with `extends`.
@@ -961,7 +1198,8 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
 - `o.m?.()` with `o` null or undefined gives undefined (ES: a TypeError, since only the call is
   optional). Labelled jumps are hidden exceptions: a `finally` between the jump and its label
   runs (as in ES), and a `catch (e)` there rethrows them unseen. `matchAll` returns an array of
-  matches (not an iterator); match results are array-like objects (`Array.isArray` is false);
+  matches (not an iterator); match results are array-like objects (`Array.isArray` is false;
+  since wave 71 they are arrays with `index`, `input` and `groups`);
   array `entries`/`keys`/`values` return arrays. `String(re)`/`re + ""` give `[object Object]`
   (a regexp's `toString` is built in; use `re.toString()` or `re.source`). `sort` with a
   comparator that is not consistent may order differently from V8 (ES leaves the order
@@ -980,13 +1218,17 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   text uses its `name` and `message` only when they are strings. `new E(...)` of an error
   constructor still goes by the name E (not its value). `String(f)` of a function is
   `function () { [code] }`.
-- Strict-mode scoping only (assigning an undeclared name throws).
+- Strict-mode scoping only (assigning an undeclared name throws). Since wave 71 sloppy code
+  makes a global instead (see the wave 71 section for what stays strict).
 - `JSON.stringify` takes one argument; a cyclic value runs out of depth (`TooDeep`) instead of
   throwing a TypeError. Converting a deeply nested array to text is bounded by the depth budget.
 - Running out of steps, heap or depth ends the run (`OutOfSteps`, `OutOfHeap`, `TooDeep`): it is
   not an exception, `catch` does not see it and `finally` does not run. ECMAScript has no budgets
   (node throws a catchable RangeError for a too-deep stack).
-- There is no garbage collector: the heap budget bounds everything allocated during a run.
+- There is no garbage collector inside the evaluator: collections run only at the points
+  wave 71 lists (between top-level statements and microtask jobs in `run_collected`, between
+  scripts and drains in `run_scripts`, and when the embedder calls `Engine::collect`); a freed
+  cell keeps one heap unit (its slot), cells are never reused, and strings are never freed.
 - `console.log` (the demo's host) prints a primitive as ECMAScript's ToString does and any object
   as `[object]` (node's util.inspect prints its contents).
 

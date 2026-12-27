@@ -1,0 +1,113 @@
+-- (Wave 71) The garbage collector (`src/gc.rt`): which cells a cell refers to (its slots), the
+-- roots of a collection, reachability, and what the closure check establishes about the marks.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, CCtor, Value, VUndef, VRef,
+    Bind, Entry, Job, HOST_OBJ
+from Rattle.script.specs.Heap use cell_at
+
+-- The cell a value refers to.
+abbrev pub vref : Value → Option ℕ
+vref (VRef c) = Some c
+vref _ = None
+
+-- The value of variable i of a scope, property i of an object, element i of an array; undefined
+-- past the end.
+abbrev pub bind_val : List Bind → ℕ → Value
+bind_val bs i = elim (get_elem? bs i) [ Some b ↦ b.val | None ↦ VUndef ]
+
+abbrev pub ent_val : List Entry → ℕ → Value
+ent_val es i = elim (get_elem? es i) [ Some e ↦ e.val | None ↦ VUndef ]
+
+abbrev pub val_at : List Value → ℕ → Value
+val_at vs i = elim (get_elem? vs i) [ Some v ↦ v | None ↦ VUndef ]
+
+-- Slot j of a cell: the cell that its j-th reference points to, None if that slot holds no
+-- reference. A scope's slot 0 is its parent and slot 1 + i its variable i; an object's slot i
+-- its property i (an accessor's object included: it is the property's value); an array's slot
+-- i its element i; a closure's slot 0 its scope; a bound function's slots its target, its
+-- `this` and its arguments; an instance's slot 0 its prototype; a constructor's slot 0 its scope.
+abbrev pub slot : Cell → ℕ → Option ℕ
+slot (CScope p bs) j = cond (eqb j 0) (Some p) (vref (bind_val bs (j - 1)))
+slot (CObj es) j = vref (ent_val es j)
+slot (CArr vs) j = vref (val_at vs j)
+slot (CFun _ s) j = cond (eqb j 0) (Some s) None
+slot (CBound t h vs) j = cond (eqb j 0) (vref t) (cond (eqb j 1) (vref h) (vref (val_at vs (j - 2))))
+slot (CInst p es) j = cond (eqb j 0) (vref p) (vref (ent_val es (j - 1)))
+slot (CCtor _ s es) j = cond (eqb j 0) (Some s) (vref (ent_val es (j - 1)))
+
+-- How many slots a cell has: every slot from this one on is None (`proofs/Gc.antt` `slot-past`).
+abbrev pub nslots : Cell → ℕ
+nslots (CScope _ bs) = length bs + 1
+nslots (CObj es) = length es
+nslots (CArr vs) = length vs
+nslots (CFun _ _) = 1
+nslots (CBound _ _ vs) = length vs + 2
+nslots (CInst _ es) = length es + 1
+nslots (CCtor _ _ es) = length es + 1
+
+-- ---- The roots
+
+abbrev pub opt_list : Option ℕ → List ℕ
+opt_list (Some c) = [ c ]
+opt_list None = []
+
+abbrev pub vals_refs : List Value → List ℕ
+vals_refs [] = []
+vals_refs (v ∷ vs) = opt_list (vref v) ++ vals_refs vs
+
+-- A job's function, arguments and cut handler.
+abbrev pub job_refs : Job → List ℕ
+job_refs j = opt_list (vref j.f) ++ (vals_refs j.args ++ opt_list (vref j.cut))
+
+abbrev pub jobs_refs : List Job → List ℕ
+jobs_refs [] = []
+jobs_refs (j ∷ js) = job_refs j ++ jobs_refs js
+
+-- The promises rejected while unhandled, with their reasons.
+abbrev pub pairs_refs : List (Value × Value) → List ℕ
+pairs_refs [] = []
+pairs_refs (p ∷ ps) = (opt_list (vref p.0) ++ opt_list (vref p.1)) ++ pairs_refs ps
+
+-- The expandos of host objects (keys from `HOST_OBJ` on). An array's expando (a key below
+-- `HOST_OBJ`, the array's cell) is no root: it is reached through its array (`Reach`'s
+-- `reach_exp`).
+abbrev pub hexp_roots : List (ℕ × ℕ) → List ℕ
+hexp_roots [] = []
+hexp_roots (p ∷ ps) = cond (leb HOST_OBJ p.0) [ p.1 ] [] ++ hexp_roots ps
+
+-- The roots of a collection at an entry's start, with `extra` the values the embedder still holds
+-- (`Engine::collect`'s argument): the global scope (cell 0, whose variables include the global
+-- object and every built-in), the microtask queue, the unhandled rejections, the error
+-- prototypes, the host objects' expandos and the host prototype.
+abbrev pub gc_roots : {H : Type 0} → St H → List Value → List ℕ
+gc_roots st extra = 0 ∷ (vals_refs extra ++ (jobs_refs st.jobs ++ (pairs_refs st.rejected
+    ++ (st.errs ++ (hexp_roots st.hexp ++ opt_list (vref st.hproto))))))
+
+-- ---- Reachability
+
+-- Cell c is reachable from the roots: a root, a slot of a reachable cell, or the expando of a
+-- reachable array (an entry `(a, c)` of `hexp`).
+pub data Reach {H : Type 0} (st : St H) (roots : List ℕ) : ℕ → Type 0 where
+  reach_root : (i c : ℕ) → get_elem? roots i ≡ Some c → Reach st roots c
+  reach_slot : (a j b : ℕ) → Reach st roots a → slot (cell_at st a) j ≡ Some b → Reach st roots b
+  reach_exp : (i a b : ℕ) → Reach st roots a → get_elem? st.hexp i ≡ Some (a, b) → Reach st roots b
+
+-- Whether cell c is marked.
+abbrev pub marked : List Bool → ℕ → Bool
+marked ms c = get_or ms c false
+
+-- What the collector's closure check establishes (`gc::closed`): every root is marked, every
+-- slot of a marked cell points to a marked cell, and so does every expando of a marked cell (or
+-- of a key past the cells: a host object's); references past the cells are ignored.
+abbrev pub Closed : {H : Type 0} → St H → List ℕ → List Bool → Type 0
+Closed st roots ms =
+    ((i r : ℕ) → get_elem? roots i ≡ Some r → r < length st.cells → marked ms r ≡ true)
+  × ((a j b : ℕ) → a < length st.cells → marked ms a ≡ true → j < nslots (cell_at st a)
+      → slot (cell_at st a) j ≡ Some b → b < length st.cells → marked ms b ≡ true)
+  × ((k a b : ℕ) → get_elem? st.hexp k ≡ Some (a, b) → (leb (length st.cells) a || marked ms a) ≡ true
+      → b < length st.cells → marked ms b ≡ true)
