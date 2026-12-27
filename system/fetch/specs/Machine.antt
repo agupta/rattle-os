@@ -20,15 +20,15 @@ from Rattle.stack.types use Input, Output, Connect, Write, Shutdown, Bind, UdpSe
 from Rattle.stack.types use Status as Told
 from Rattle.stack.specs.Table use state_code
 from Rattle.net.specs.Respond use same
-from Rattle.wire.types use Header, HttpError, HttpResponse, Response, ARecord, Url
+from Rattle.wire.types use Header, HttpError, HttpResponse, Response, ARecord, Url, ResponseParser, Malformed
 from Rattle.wire.specs.Url use parse_url
 from Rattle.wire.specs.Dns use query, parse_response, name_at
 from Rattle.wire.specs.Request use write_request, write_request_body
 from Rattle.wire.specs.Bytes use decimal
-from Rattle.wire.specs.Response use start, feed, finish, complete
+from Rattle.wire.specs.Response use start, start_with, feed, finish, complete
 from Rattle.wire.specs.Bytes use eq_ci
 from Rattle.wire.specs.Coding use content_coding
-from Rattle.fetch.specs.Decode use decode_body
+from Rattle.fetch.specs.Decode use decode_body, decode_all
 from Rattle.fetch.specs.Quad use ipv4_literal
 from native.List use replicate
 from Rattle.jar.types use Jar
@@ -97,13 +97,18 @@ abbrev pub status_of : HttpResponse → Option (List ℕ) → Status
 status_of r None = Failed BadEncoding
 status_of r (Some b) = Done (record r { body = b })
 
-unfoldable pub done_status : ℕ → HttpResponse → Status
-done_status cap r = status_of r (decode_body cap (content_coding r.headers) r.body)
+-- Wave 66: a fetch made `modern` decodes by `decode_all` (every coding its Content-Encoding
+-- headers list, `br` included); any other by the wave-12 rules (one coding, no `br`), as before.
+abbrev pub body_of : Bool → ℕ → HttpResponse → Option (List ℕ)
+body_of m cap r = cond m (decode_all cap r.headers r.body) (decode_body cap (content_coding r.headers) r.body)
+
+unfoldable pub done_status : Bool → ℕ → HttpResponse → Status
+done_status m cap r = status_of r (body_of m cap r)
 
 -- The fetch is over, with response r (as `done_status` says); our side of the connection is
 -- closed.
 abbrev pub done : Fetch → HttpResponse → Fetch
-done f r = record (shut f) { phase = OVER; status = done_status f.params.cap r }
+done f r = record (shut f) { phase = OVER; status = done_status f.modern f.params.cap r }
 
 -- ---- Starting: the URL, the address
 
@@ -182,6 +187,20 @@ ae_header = record {
 abbrev pub request_headers : List Header
 request_headers = [ ua_header, ae_header ]
 
+-- Wave 66: `Accept-Encoding: gzip, deflate, br`, asked for by a `modern` fetch over TLS only (as
+-- browsers do: `br` only on https).
+abbrev pub ae_br_header : Header
+ae_br_header = record {
+  name = [ 65, 99, 99, 101, 112, 116, 45, 69, 110, 99, 111, 100, 105, 110, 103 ];
+  value = [ 103, 122, 105, 112, 44, 32, 100, 101, 102, 108, 97, 116, 101, 44, 32, 98, 114 ];
+}
+
+abbrev pub ae_for : Bool → Header
+ae_for b = cond b ae_br_header ae_header
+
+abbrev pub request_headers_for : Bool → List Header
+request_headers_for b = [ ua_header, ae_for b ]
+
 -- "POST"
 abbrev pub post_word : List ℕ
 post_word = [ 80, 79, 83, 84 ]
@@ -213,6 +232,10 @@ abbrev pub is_https : Transport → Bool
 is_https Plain = false
 is_https Tls = true
 
+-- Whether f's request asks for `br` (wave 66): f is `modern` and its transport is TLS.
+abbrev pub asks_br : Fetch → Bool
+asks_br f = f.modern && is_https f.transport
+
 -- A `Cookie` header with the value c, or no header if c is empty.
 abbrev pub cookies_of : List ℕ → List Header
 cookies_of c = cond (eqb (length c) 0) [] [ record { name = cookie_word; value = c } ]
@@ -239,6 +262,10 @@ ctype_header c = record { name = [ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121
 abbrev pub body_headers : List ℕ → ℕ → List Header
 body_headers c n = [ ua_header, ae_header, ctype_header c, cl_header n ]
 
+-- Wave 66: the same with the Accept-Encoding header `ae_for b`.
+abbrev pub body_headers_for : Bool → List ℕ → ℕ → List Header
+body_headers_for b c n = [ ua_header, ae_for b, ctype_header c, cl_header n ]
+
 -- The caller's headers the request carries: `extra` without the forbidden ones.
 abbrev pub caller_part : Fetch → List Header
 caller_part f = allowed_only f.extra
@@ -252,10 +279,12 @@ caller_part f = allowed_only f.extra
 -- Wave 40: the method is the fetch's verb's (`method_of`: GET and POST for verb 0), the body's
 -- type the caller's (`type_of f.ctype`), and the caller's allowed headers, then the cache's
 -- validators (`validators f.etag f.since`), go before the Cookie header.
+-- Wave 66: the Accept-Encoding header is `ae_for (asks_br f)` (`br` added for a `modern` fetch
+-- over TLS).
 unfoldable pub request : Fetch → Option (List ℕ)
 request f =
-    cond f.post (write_request_body (method_of f.verb true) f.host f.path (body_headers f.ctype (length f.body) ++ caller_part f ++ validators f.etag f.since ++ cookie_part f) f.body)
-      (write_request (method_of f.verb false) f.host f.path (request_headers ++ caller_part f ++ validators f.etag f.since ++ cookie_part f))
+    cond f.post (write_request_body (method_of f.verb true) f.host f.path (body_headers_for (asks_br f) f.ctype (length f.body) ++ caller_part f ++ validators f.etag f.since ++ cookie_part f) f.body)
+      (write_request (method_of f.verb false) f.host f.path (request_headers_for (asks_br f) ++ caller_part f ++ validators f.etag f.since ++ cookie_part f))
 
 abbrev pub send_with : Fetch → Option (List ℕ) → Fetch
 send_with f None = close_fail f BadUrl
@@ -334,9 +363,15 @@ after_feed f =
 abbrev pub holds : Fetch → ℕ → Bool
 holds f j = (eqb f.phase OPENING || eqb f.phase RECEIVING) && eqb j f.slot
 
--- Bytes delivered on slot j.
+-- Bytes delivered on slot j. Wave 66: a `modern` fetch given bytes on its connection before
+-- it has written its request (phase OPENING) drops the connection and fails (`Http Malformed`):
+-- no byte that came before the request is ever read as its response (`lemmas/Attribution`).
 abbrev pub on_data : Fetch → ℕ → List ℕ → Fetch
-on_data f j b = cond (holds f j) (after_feed (record f { parser = feed f.parser (incoming f.transport b) })) f
+on_data f j b =
+    cond (holds f j)
+        (cond (f.modern && eqb f.phase OPENING) (close_fail f (Http Malformed))
+            (after_feed (record f { parser = feed f.parser (incoming f.transport b) })))
+        f
 
 -- ---- The connection's state (codes as `stack`'s `state_code`: 0 Closed, 2 SynSent,
 -- 4 Established, 7 CloseWait, 11 Ended)
@@ -388,8 +423,15 @@ on_udp f dp d =
 
 -- ---- The stack's outputs
 
+-- The parser a connection starts with (wave 66): `wire`'s strict mode for a `modern` fetch
+-- (interim 1xx responses skipped, 101 refused, Transfer-Encoding with Content-Length refused,
+-- at most MAX_HEADERS header lines), and for a modern HEAD (verb 1) a response without a body.
+-- For every other fetch it is `start`, as before (lemma `start-old`).
+abbrev pub parser_start : Fetch → ResponseParser
+parser_start f = start_with f.modern (f.modern && eqb f.verb 1)
+
 abbrev pub on_opened : Fetch → ℕ → Fetch
-on_opened f k = cond (eqb f.phase CONNECTING) (record f { slot = k; phase = OPENING; parser = start }) f
+on_opened f k = cond (eqb f.phase CONNECTING) (record f { slot = k; phase = OPENING; parser = parser_start f }) f
 
 abbrev pub on_full : Fetch → Fetch
 on_full f = cond (eqb f.phase CONNECTING) (fail f NoSlot) f
@@ -467,6 +509,6 @@ settled f = record f { todo = []; status = Pending }
 abbrev pub fresh : List ℕ → Params → Fetch
 fresh url params = record {
   params = params; url = url; phase = IDLE; host = []; port = 80; path = []; addr = replicate 4 0;
-  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; verb = 0; ctype = []; extra = []; etag = []; since = []; jar = jar_empty; clock = 0; parser = start; todo = [];
+  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; verb = 0; ctype = []; extra = []; etag = []; since = []; modern = false; jar = jar_empty; clock = 0; parser = start; todo = [];
   status = Pending;
 }

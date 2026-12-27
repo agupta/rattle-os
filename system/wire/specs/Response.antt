@@ -116,8 +116,31 @@ chunked_word = [ 99, 104, 117, 110, 107, 101, 100 ]
 abbrev pub start : ResponseParser
 start = record {
   phase = 0; line = []; head = 0; status = 0; headers = []; body = []; left = 0; length = 0;
-  has_length = false; chunked = false; error = Malformed;
+  has_length = false; chunked = false; error = Malformed; strict = false; head_only = false; surplus = false;
 }
+
+-- ---- Wave 66: the strict mode, a response to HEAD, and bytes after the response
+--
+-- Three fields, all false in `start`, so that the parser above is unchanged:
+-- - `strict` (RFC 9112's stricter readings, for a fetch made `modern`): an interim response
+--   (1xx other than 101) is skipped, its headers dropped, and the next status line read (RFC 9110
+--   15.2: 100 Continue, 103 Early Hints); 101 (a protocol switch, never asked for) is
+--   `Unsupported`; a response with both Transfer-Encoding and Content-Length is `Malformed`
+--   (RFC 9112 6.3 point 3: "ought to be handled as an error", a smuggling attempt); more than
+--   `MAX_HEADERS` header lines in one response head are `TooLarge`.
+-- - `head_only`: the response answers a HEAD request, so it has no body whatever its headers
+--   say (RFC 9110 9.3.2): it is complete at the end of its headers.
+-- - `surplus`: a byte arrived after the response was complete (phase 9). Such bytes are still
+--   ignored; the flag only records that there were some (a connection with them must not be
+--   reused: the bytes would be taken for the next response).
+
+-- The most header lines one response head may have in strict mode.
+abbrev pub MAX_HEADERS : ℕ
+MAX_HEADERS = 100
+
+-- A parser that has read nothing, strict or not, for a response to HEAD or not.
+abbrev pub start_with : Bool → Bool → ResponseParser
+start_with st h = record start { strict = st; head_only = h }
 
 abbrev pub fail : ResponseParser → HttpError → ResponseParser
 fail s e = record s { phase = 10; error = e }
@@ -130,8 +153,8 @@ with_length s (Some n) =
 
 -- Every header is kept. Content-Length sets the length; Transfer-Encoding must be exactly
 -- "chunked" (other codings are not supported).
-abbrev pub add_header : ResponseParser → Header → ResponseParser
-add_header s h =
+abbrev pub keep_header : ResponseParser → Header → ResponseParser
+keep_header s h =
     cond (eq_ci h.name content_length_word) (with_length (record s { headers = s.headers ++ [ h ] }) (cl_value h.value))
     (cond (eq_ci h.name transfer_encoding_word)
         (cond (eq_ci h.value chunked_word)
@@ -139,17 +162,28 @@ add_header s h =
             (fail (record s { headers = s.headers ++ [ h ] }) Unsupported))
         (record s { headers = s.headers ++ [ h ] }))
 
+-- Wave 66: in strict mode, a header line beyond `MAX_HEADERS` is `TooLarge`.
+abbrev pub add_header : ResponseParser → Header → ResponseParser
+add_header s h = cond (s.strict && leb MAX_HEADERS (length s.headers)) (fail s TooLarge) (keep_header s h)
+
+-- An interim response's head is dropped, and the next status line read.
+abbrev pub interim : ResponseParser → ResponseParser
+interim s = record s { phase = 0; headers = []; has_length = false; length = 0; chunked = false }
+
 -- After the empty line (RFC 9112 section 6.3): 1xx responses are not supported; 204 and 304 have
 -- no body; chunked wins over Content-Length; without either the body runs until the connection
--- closes.
+-- closes. Wave 66: in strict mode a 1xx other than 101 is skipped (`interim`) and a response
+-- with both Transfer-Encoding and Content-Length is `Malformed`; a response to HEAD
+-- (`head_only`) has no body.
 abbrev pub end_headers : ResponseParser → ResponseParser
 end_headers s =
-    cond (ltb s.status 200) (fail s Unsupported)
-    (cond (eqb s.status 204 || eqb s.status 304) (record s { phase = 9 })
+    cond (ltb s.status 200) (cond (s.strict && not (eqb s.status 101)) (interim s) (fail s Unsupported))
+    (cond (s.strict && s.chunked && s.has_length) (fail s Malformed)
+    (cond (eqb s.status 204 || eqb s.status 304 || s.head_only) (record s { phase = 9 })
     (cond s.chunked (record s { phase = 4 })
     (cond s.has_length
         (cond (eqb s.length 0) (record s { phase = 9 }) (record s { phase = 2; left = s.length }))
-        (record s { phase = 3 }))))
+        (record s { phase = 3 })))))
 
 abbrev pub on_header_line : ResponseParser → Option Header → ResponseParser
 on_header_line s None = fail s Malformed
@@ -202,7 +236,8 @@ step s b =
     (cond (eqb s.phase 6)
         (cond (eqb b 13) (record s { phase = 7 }) (cond (eqb b 10) (record s { phase = 4 }) (fail s Malformed)))
     (cond (eqb s.phase 7) (cond (eqb b 10) (record s { phase = 4 }) (fail s Malformed))
-    s))))))
+    (cond (eqb s.phase 9) (record s { surplus = true })
+    s)))))))
 
 -- Many bytes.
 abbrev pub feed : ResponseParser → List ℕ → ResponseParser
@@ -239,3 +274,8 @@ concat (c ∷ cs) = c ++ concat cs
 abbrev pub feed_all : ResponseParser → List (List ℕ) → ResponseParser
 feed_all s [] = s
 feed_all s (c ∷ cs) = feed_all (feed s c) cs
+
+-- The spec parser over a whole response, in a mode (wave 66). `parse_with false false` is
+-- `parse_http`.
+abbrev pub parse_with : Bool → Bool → List ℕ → Result HttpResponse HttpError
+parse_with st h bytes = finish (feed (start_with st h) bytes)

@@ -853,3 +853,299 @@ fn cache_rules() {
     assert!(hit_body(&c, b"http://h/many/a", 31, false).is_none());
     assert!(hit_body(&c, b"http://h/many/t", 31, false).is_some());
 }
+
+/// The request a fetch of `url` writes once established (`modern` and `tls` as given).
+#[partial]
+fn first_request(url: &[u8], modern: bool, tls: bool, post: bool) -> Vec<u8> {
+    let mut f = if post { Fetch::new_post(url, params(), b"a=1") } else { Fetch::new(url, params()) };
+    if modern {
+        f = f.modern();
+    }
+    f.tls = tls;
+    act(&mut f, Event::Start);
+    act(&mut f, Event::Out(Output::Opened(3)));
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    match nth(&f, 0) {
+        Some(Input::Write(_k, r)) => bytes(r),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+#[partial]
+fn modern_requests() {
+    // Wave 66: `br` is asked for by a modern fetch over TLS only.
+    assert!(same(&first_request(b"https://10.0.2.2/z", true, true, false),
+        b"GET /z HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate, br\r\n\r\n"));
+    assert!(same(&first_request(b"https://10.0.2.2/z", true, true, true),
+        b"POST /z HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate, br\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1"));
+    assert!(same(&first_request(b"http://10.0.2.2/z", true, true, false),
+        b"GET /z HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"));
+    assert!(same(&first_request(b"https://10.0.2.2/z", false, true, false),
+        b"GET /z HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"));
+}
+
+/// A fetch of `url` (made modern if `modern`, with verb `verb`) established on slot 3, then
+/// given `response` in one piece.
+#[partial]
+fn answered(modern: bool, verb: u8, response: &[u8]) -> Fetch {
+    let mut f = Fetch::new(b"http://10.0.2.2/z", params()).with_request(verb, b"", &[]);
+    if modern {
+        f = f.modern();
+    }
+    act(&mut f, Event::Start);
+    act(&mut f, Event::Out(Output::Opened(3)));
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    act(&mut f, Event::Out(Output::Data(3, bytes(response))));
+    f
+}
+
+/// The fetch after the peer closes its side of slot 3.
+#[partial]
+fn closed(f: Fetch) -> Fetch {
+    let mut g = f;
+    act(&mut g, Event::Out(Output::Status(3, State::CloseWait)));
+    g
+}
+
+#[test]
+#[partial]
+fn modern_parsing() {
+    // Wave 66: a modern fetch skips 103 Early Hints; an old one fails on it, as before.
+    let hints: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </s.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    match &answered(true, 0, hints).status {
+        Status::Done(r) => assert!(r.status == 200 && same(&r.body, b"ok")),
+        _ => assert!(false),
+    }
+    assert!(error_kind(&closed(answered(false, 0, hints)).status) == 9);
+    // Transfer-Encoding with Content-Length: refused by a modern fetch.
+    let both: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    assert!(error_kind(&closed(answered(true, 0, both)).status) == 9);
+    assert!(status_kind(&answered(false, 0, both).status) == 1);
+    // HEAD: a modern fetch is done at the end of the headers.
+    let head: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n";
+    match &answered(true, 1, head).status {
+        Status::Done(r) => assert!(r.status == 200 && r.body.len() == 0),
+        _ => assert!(false),
+    }
+    assert!(status_kind(&answered(false, 1, head).status) == 0);
+}
+
+// ---- Wave 66: the pool of persistent connections
+
+/// The slot of the first `Opened` in `told`, or 99.
+#[partial]
+fn opened_in(told: &[Output]) -> usize {
+    for o in told {
+        match o {
+            Output::Opened(k) => return *k,
+            _ => {}
+        }
+    }
+    99
+}
+
+/// Gives every output in `told` to the pool, as events, in order (and those they tell, once).
+#[partial]
+fn give_all(p: &mut crate::pool::Pool, st: &mut Stack, told: Vec<Output>) -> Status {
+    let mut frames = Vec::new();
+    let mut last = Status::Pending;
+    for o in told {
+        let mut more = Vec::new();
+        last = p.step(st, Event::Out(o), &mut frames, &mut more);
+    }
+    last
+}
+
+#[partial]
+fn modern_get(url: &[u8]) -> Fetch {
+    Fetch::new(url, params()).modern()
+}
+
+const OK2: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+#[test]
+#[partial]
+fn pool_keeps_and_reuses() {
+    let mut st = test_stack();
+    let mut frames = Vec::new();
+    let mut p = crate::pool::Pool::new(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut told = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut told);
+    let k = opened_in(&told);
+    assert!(k < 8);
+    let _ = give_all(&mut p, &mut st, told);
+    let mut t2 = Vec::new();
+    let _ = p.step(&mut st, Event::Out(Output::Status(k, State::Established)), &mut frames, &mut t2);
+    assert!(p.fetch().phase == 4);
+    let s = p.step(&mut st, Event::Out(Output::Data(k, bytes(OK2))), &mut frames, &mut t2);
+    match s {
+        Status::Done(r) => assert!(same(&r.body, b"ok")),
+        _ => assert!(false),
+    }
+    // Kept: one idle connection, one opened.
+    assert!(p.idle_count() == 1);
+    let (o, r, _) = p.counts();
+    assert!(o == 1 && r == 0);
+    // The next fetch to the same host and port writes its request on the same slot, at once.
+    p.begin(modern_get(b"http://10.0.2.2:8089/b"), None);
+    let mut t3 = Vec::new();
+    let s = p.step(&mut st, Event::Start, &mut frames, &mut t3);
+    assert!(status_kind(&s) == 0);
+    assert!(p.fetch().phase == 4 && p.fetch().slot == k);
+    assert!(p.idle_count() == 0);
+    let (o, r, _) = p.counts();
+    assert!(o == 1 && r == 1);
+    // A response with a byte after it: answered, but the connection is not kept.
+    let s = p.step(&mut st, Event::Out(Output::Data(k, bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\n"))), &mut frames, &mut t3);
+    match s {
+        Status::Done(r) => assert!(same(&r.body, b"ok")),
+        _ => assert!(false),
+    }
+    assert!(p.idle_count() == 0);
+    // Another host: a connection of its own.
+    p.begin(modern_get(b"http://10.0.2.3:8089/c"), None);
+    let mut t4 = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut t4);
+    assert!(p.fetch().phase == 2);
+}
+
+#[test]
+#[partial]
+fn pool_drops_and_retries() {
+    let mut st = test_stack();
+    let mut frames = Vec::new();
+    // A connection kept, then a byte on it while idle: shut and forgotten.
+    let mut p = crate::pool::Pool::new(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut told = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut told);
+    let k = opened_in(&told);
+    let _ = give_all(&mut p, &mut st, told);
+    let mut t2 = Vec::new();
+    let _ = p.step(&mut st, Event::Out(Output::Status(k, State::Established)), &mut frames, &mut t2);
+    let _ = p.step(&mut st, Event::Out(Output::Data(k, bytes(OK2))), &mut frames, &mut t2);
+    assert!(p.idle_count() == 1);
+    let _ = p.step(&mut st, Event::Out(Output::Data(k, bytes(b"HTTP/1.1 200 OK\r\n"))), &mut frames, &mut t2);
+    assert!(p.idle_count() == 0);
+    // Kept again (a fresh connection), then the server closes it as the next request goes out:
+    // the GET fails before any byte, and is tried once more on a fresh connection.
+    p.begin(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut t3 = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut t3);
+    let k2 = opened_in(&t3);
+    let _ = give_all(&mut p, &mut st, t3);
+    let mut t4 = Vec::new();
+    let _ = p.step(&mut st, Event::Out(Output::Status(k2, State::Established)), &mut frames, &mut t4);
+    let _ = p.step(&mut st, Event::Out(Output::Data(k2, bytes(OK2))), &mut frames, &mut t4);
+    assert!(p.idle_count() == 1);
+    p.begin(modern_get(b"http://10.0.2.2:8089/b"), Some(modern_get(b"http://10.0.2.2:8089/b")));
+    let mut t5 = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut t5);
+    assert!(p.fetch().phase == 4 && p.fetch().slot == k2);
+    let mut t6 = Vec::new();
+    let s = p.step(&mut st, Event::Out(Output::Status(k2, State::CloseWait)), &mut frames, &mut t6);
+    assert!(status_kind(&s) == 0);
+    let (_, _, tries) = p.counts();
+    assert!(tries == 1);
+    assert!(p.fetch().phase == 2);
+    // A POST in the same position fails for good.
+    let mut q = crate::pool::Pool::new(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut u = Vec::new();
+    let _ = q.step(&mut st, Event::Start, &mut frames, &mut u);
+    let k3 = opened_in(&u);
+    let _ = give_all(&mut q, &mut st, u);
+    let mut u2 = Vec::new();
+    let _ = q.step(&mut st, Event::Out(Output::Status(k3, State::Established)), &mut frames, &mut u2);
+    let _ = q.step(&mut st, Event::Out(Output::Data(k3, bytes(OK2))), &mut frames, &mut u2);
+    assert!(q.idle_count() == 1);
+    let post = Fetch::new_post(b"http://10.0.2.2:8089/p", params(), b"x=1").modern();
+    let post2 = Fetch::new_post(b"http://10.0.2.2:8089/p", params(), b"x=1").modern();
+    q.begin(post, Some(post2));
+    let mut u3 = Vec::new();
+    let _ = q.step(&mut st, Event::Start, &mut frames, &mut u3);
+    assert!(q.fetch().phase == 4);
+    let s = q.step(&mut st, Event::Out(Output::Status(k3, State::CloseWait)), &mut frames, &mut u3);
+    assert!(status_kind(&s) == 2);
+    let (_, _, tries) = q.counts();
+    assert!(tries == 0);
+}
+
+fn hdr(n: &[u8], v: &[u8]) -> Header {
+    Header { name: n.to_vec(), value: v.to_vec() }
+}
+
+#[test]
+#[partial]
+fn policy_rules() {
+    use crate::policy::*;
+    // Retry-After: seconds, or an HTTP date (Sun, 06 Nov 1994 08:49:37 GMT is 784111777).
+    let mut hs = Vec::new();
+    hs.push(hdr(b"Retry-After", b"120"));
+    assert!(retry_after(&hs, 0) == Some(120));
+    let mut hd = Vec::new();
+    hd.push(hdr(b"retry-after", b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    assert!(retry_after(&hd, 784111700) == Some(77));
+    assert!(retry_after(&hd, 784111800) == Some(0));
+    let mut hx = Vec::new();
+    hx.push(hdr(b"Retry-After", b"soon"));
+    assert!(retry_after(&hx, 0).is_none());
+    // End-to-end headers: hop-by-hop and Connection-listed ones dropped.
+    let mut e = Vec::new();
+    e.push(hdr(b"Connection", b"keep-alive, X-Secret"));
+    e.push(hdr(b"X-Secret", b"1"));
+    e.push(hdr(b"Content-Type", b"text/html"));
+    e.push(hdr(b"Keep-Alive", b"timeout=5"));
+    e.push(hdr(b"Trailer", b"X-T"));
+    let kept = end_to_end(&e);
+    assert!(kept.len() == 1);
+    assert!(same(&kept[0].name, b"Content-Type"));
+    // Referer under strict-origin-when-cross-origin.
+    assert!(same(&referer(b"https://a.test/p/q#frag", b"https://a.test/x"), b"https://a.test/p/q"));
+    assert!(same(&referer(b"https://a.test/p/q", b"https://b.test/x"), b"https://a.test/"));
+    assert!(referer(b"https://a.test/p/q", b"http://a.test/x").len() == 0);
+    assert!(same(&referer(b"http://a.test:8080/p", b"https://a.test/x"), b"http://a.test:8080/"));
+    assert!(same(&referer(b"http://a.test:80/p", b"http://a.test/x"), b"http://a.test:80/p"));
+    // Origin on unsafe methods only.
+    assert!(origin_for(false, 0, b"http://a.test/p").is_none());
+    assert!(origin_for(false, 1, b"http://a.test/p").is_none());
+    match origin_for(true, 0, b"https://a.test:8443/p") {
+        Some(o) => assert!(same(&o, b"https://a.test:8443")),
+        None => assert!(false),
+    }
+    match origin_for(false, 3, b"nonsense") {
+        Some(o) => assert!(same(&o, b"null")),
+        None => assert!(false),
+    }
+    // Location keeps the fragment of the URL it redirects from, unless it has its own.
+    assert!(same(&location_fragment(b"http://a.test/p#top", b"/q"), b"/q#top"));
+    assert!(same(&location_fragment(b"http://a.test/p#top", b"/q#end"), b"/q#end"));
+    assert!(same(&location_fragment(b"http://a.test/p", b"/q"), b"/q"));
+}
+
+#[test]
+#[partial]
+fn freshness_rules() {
+    use crate::cache::{current_age, fresh_left, fresh_life};
+    // Explicit: max-age.
+    let mut a = Vec::new();
+    a.push(hdr(b"Cache-Control", b"max-age=60"));
+    a.push(hdr(b"Age", b"10"));
+    assert!(fresh_life(&a, 1000) == 60);
+    assert!(current_age(&a, 1000, 1020) == 30);
+    assert!(fresh_left(&a, 1000, 1020) == 30);
+    assert!(fresh_left(&a, 1000, 1100) == 0);
+    // Heuristic: 10% of Date - Last-Modified (1000 s), bounded by a day.
+    let mut h = Vec::new();
+    h.push(hdr(b"Date", b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    h.push(hdr(b"Last-Modified", b"Sun, 06 Nov 1994 08:32:57 GMT"));
+    assert!(fresh_life(&h, 0) == 100);
+    let mut old = Vec::new();
+    old.push(hdr(b"Date", b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    old.push(hdr(b"Last-Modified", b"Sun, 06 Nov 1984 08:49:37 GMT"));
+    assert!(fresh_life(&old, 0) == 86400);
+    // An Expires header, even one in the past, is explicit: no heuristic.
+    let mut x = Vec::new();
+    x.push(hdr(b"Expires", b"0"));
+    x.push(hdr(b"Last-Modified", b"Sun, 06 Nov 1984 08:49:37 GMT"));
+    assert!(fresh_life(&x, 5) == 0);
+}

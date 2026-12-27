@@ -6,7 +6,10 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.wire.types use Coding, Identity, Gzip, Deflate, Unknown
+from Rattle.wire.types use Coding, Identity, Gzip, Deflate, Unknown, Brotli, Header
+from Rattle.wire.specs.Coding use content_codings
+from Rattle.brotli.specs.Stream use decode as brotli_decode
+from native.List use get_or
 from Rattle.flate.specs.Inflate use inflate
 from Rattle.flate.specs.Container use zlib, gzip
 
@@ -29,12 +32,16 @@ deflate lim b = or_raw lim b (zlib lim b)
 
 -- A non-empty body in coding c, with at most `lim` bytes of output: `identity` is the body
 -- itself; `gzip` is one gzip member (RFC 1952: header, DEFLATE, CRC-32 and length checked);
--- `deflate` as above; any other coding is not decoded (`None`).
+-- `deflate` as above; `br` (wave 66) is one Brotli stream (RFC 7932, `brotli`'s `decode`, which
+-- also refuses more than `lim` bytes of output: its clause `limited`); any other coding is not
+-- decoded (`None`). (`Brotli` comes only from wave 66's `content_codings`: `content_coding`
+-- reads `br` as `Unknown`, so a fetch that uses it never decodes Brotli.)
 abbrev pub decode_with : ℕ → Coding → List ℕ → Option (List ℕ)
 decode_with lim Identity b = Some b
 decode_with lim Gzip b = within lim (gzip lim b)
 decode_with lim Deflate b = within lim (deflate lim b)
 decode_with lim Unknown b = None
+decode_with lim Brotli b = within lim (brotli_decode lim b)
 
 -- The body as the server meant it. An empty body has nothing to decode, whatever the coding (a
 -- 204 response, say, may still name one); otherwise as `decode_with`. `None`: the body is not in
@@ -42,3 +49,37 @@ decode_with lim Unknown b = None
 abbrev pub decode_body : ℕ → Coding → List ℕ → Option (List ℕ)
 decode_body lim c [] = Some []
 decode_body lim c (x ∷ xs) = decode_with lim c (x ∷ xs)
+
+-- ---- Wave 66: a list of codings
+
+-- At most this many codings are undone (a longer list is refused: each one costs a full decode).
+abbrev pub MAX_CODINGS : ℕ
+MAX_CODINGS = 4
+
+-- The coding at position i of the list (`identity` past its end).
+abbrev pub coding_at : List Coding → ℕ → Coding
+coding_at cs i = get_or cs i Identity
+
+-- Undo the first i codings of the list, last first: the coding applied last is undone first
+-- (RFC 9110 8.4: the codings are listed in the order they were applied). Each step is
+-- `decode_body`, under the same limit.
+abbrev pub undo_at : ℕ → List Coding → ℕ → List ℕ → Option (List ℕ)
+undo_at lim cs zero b = Some b
+undo_at lim cs (suc i) b = elim (decode_body lim (coding_at cs i) b) [
+  | None ↦ None
+  | Some d ↦ undo_at lim cs i d
+]
+
+abbrev pub decode_list : ℕ → List Coding → List ℕ → Option (List ℕ)
+decode_list lim cs b = undo_at lim cs (length cs) b
+
+-- The body of a response with headers hs as the server meant it (wave 66): every coding its
+-- Content-Encoding headers list (`wire`'s `content_codings`: `gzip`, `x-gzip`, `deflate`,
+-- `identity`, `br`, in a list or in several headers) undone in reverse order, each within `lim`
+-- bytes; no Content-Encoding is the body as sent. `None`: an unknown coding (unless the body is
+-- empty), a body not in its coding, output over `lim`, or more than `MAX_CODINGS` codings. An
+-- empty body is itself, whatever the headers say (as for `decode_body`).
+abbrev pub decode_all : ℕ → List Header → List ℕ → Option (List ℕ)
+decode_all lim hs [] = Some []
+decode_all lim hs (x ∷ xs) =
+    cond (ltb MAX_CODINGS (length (content_codings hs))) None (decode_list lim (content_codings hs) (x ∷ xs))

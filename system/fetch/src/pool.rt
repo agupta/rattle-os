@@ -1,0 +1,342 @@
+//! Wave 66: persistent connections. A `Pool` runs fetches one after another and keeps their
+//! connections open between them, keyed by scheme, host and port (`specs/Pool.antt`).
+//!
+//! The pool sits between a `Fetch` and the stack, as `Fetch::step` does, using `Fetch::decide`:
+//! the machine decides its inputs, and the pool steps the stack on them, but for two:
+//! - a `Connect` of a `modern` fetch over plain TCP to a host and port it holds an idle
+//!   connection to (`specs.serves`) is not given to the stack; the pool tells the fetch instead
+//!   that the idle connection's slot opened and is established (`Opened`, then `Status
+//!   Established`: ordinary events, so every theorem about the machine's trace holds of them, the
+//!   attribution theorem included), and the fetch writes its request on it;
+//! - the `Shutdown` that ends a fetch's connection after a response is not given to the stack if
+//!   the connection may be used again (`specs.reusable`: certain framing, read whole, no byte
+//!   after the response, no `Connection: close`, fewer than `MAX_USES` requests, fewer than
+//!   `MAX_IDLE` idle); the connection becomes idle.
+//! An idle connection that gets any byte, or any news of its state (the server closing it), is
+//! shut and forgotten at once: a connection with unread bytes is never used again. One idle for
+//! `IDLE_TICKS` ticks is shut too.
+//!
+//! A fetch that failed on a reused connection before any byte of a response arrived (the server
+//! had closed the idle connection as the request went out) is tried once more on a fresh
+//! connection, from the copy given to `begin`, if it is idempotent and has no body
+//! (`specs.may_retry`): never a POST.
+//!
+//! Only plain TCP connections are kept: an `https:` fetch is refused by `Fetch` itself (`tls`
+//! false), and the TLS session would have to move with the connection (see the README).
+
+use crate::{Event, Fetch, Status, Transport};
+use stack::{Input, Output, Stack};
+use std::mem;
+use tcp::State;
+use wire::{HttpResponse, ResponseParser};
+
+/// The most idle connections kept (`specs.MAX_IDLE`).
+pub const MAX_IDLE: usize = 4;
+/// The most requests one connection carries (`specs.MAX_USES`).
+pub const MAX_USES: u32 = 100;
+/// How many ticks an idle connection is kept (`specs.IDLE_TICKS`).
+pub const IDLE_TICKS: u32 = 25;
+
+/// An idle connection: to `host` (the name or dotted quad of the URL) and `port` over plain TCP,
+/// in stack slot `slot`, having carried `uses` requests, idle for `ticks` ticks.
+#[derive(Drop)]
+pub struct Idle {
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub slot: usize,
+    pub uses: u32,
+    pub ticks: u32,
+}
+
+/// The pool, and the fetch it runs. `mirror` is the pool's own parser of the bytes that arrived on
+/// the fetch's connection after its request, in the fetch's mode: by the attribution theorem it
+/// reads what the machine's parser reads, and it tells whether the response ended with no byte
+/// after it. Counters: connections opened, connections reused, fetches tried again.
+#[derive(Drop)]
+pub struct Pool {
+    idle: Vec<Idle>,
+    fetch: Fetch,
+    again: Option<Fetch>,
+    reused: bool,
+    retried: bool,
+    fresh_only: bool,
+    uses: u32,
+    seen: bool,
+    mirror: ResponseParser,
+    opened: u32,
+    reuses: u32,
+    retries: u32,
+}
+
+/// Whether a connection may go back to the pool after response `r` (`specs.reusable`).
+pub fn reusable(f: &Fetch, m: &ResponseParser, r: &HttpResponse, uses: u32, n: usize) -> bool
+    ensures { result ≡ specs.reusable f.now m.now r.now uses n }
+{
+    let plain = match f.transport {
+        Transport::Plain => true,
+        Transport::Tls => false,
+    };
+    f.modern && plain && m.is_complete() && !m.has_surplus() && !wire::connection_close(r.headers.as_slice())
+        && uses < MAX_USES && n < MAX_IDLE
+}
+
+/// Whether an idle connection to `host` and `port` may serve fetch `f` (`specs.serves`).
+pub fn serves(f: &Fetch, host: &[u8], port: u16) -> bool
+    ensures { result ≡ specs.serves f.now host.now port }
+{
+    let plain = match f.transport {
+        Transport::Plain => true,
+        Transport::Tls => false,
+    };
+    f.modern && plain && stack::route::same(host, f.host.as_slice()) && port == f.port
+}
+
+/// Whether a failed fetch is tried again on a fresh connection (`specs.may_retry`).
+pub fn may_retry(f: &Fetch, reused: bool, seen: bool, retried: bool) -> bool
+    ensures { result ≡ specs.may_retry f.now reused seen retried }
+{
+    reused && !seen && !f.post && (f.verb == 0 || f.verb == 1 || f.verb == 3) && !retried
+}
+
+/// The parser a fetch's connection starts with (the machine's `parser_start`).
+fn mirror_start(f: &Fetch) -> ResponseParser {
+    ResponseParser::with_mode(f.modern, f.modern && f.verb == 1)
+}
+
+impl Pool {
+    /// A pool with no connection, to run `f` (and `again`, its copy, for the one retry).
+    pub fn new(f: Fetch, again: Option<Fetch>) -> Pool {
+        let m = mirror_start(&f);
+        Pool {
+            idle: Vec::new(),
+            fetch: f,
+            again,
+            reused: false,
+            retried: false,
+            fresh_only: false,
+            uses: 0,
+            seen: false,
+            mirror: m,
+            opened: 0,
+            reuses: 0,
+            retries: 0,
+        }
+    }
+
+    /// The next fetch, once the last one is over; the idle connections stay.
+    pub fn begin(&mut self, f: Fetch, again: Option<Fetch>) {
+        self.mirror = mirror_start(&f);
+        self.fetch = f;
+        self.again = again;
+        self.reused = false;
+        self.retried = false;
+        self.fresh_only = false;
+        self.uses = 0;
+        self.seen = false;
+    }
+
+    /// The fetch being run.
+    pub fn fetch(&self) -> &Fetch {
+        &self.fetch
+    }
+
+    /// How many idle connections the pool holds (at most `MAX_IDLE`: one is added only below it).
+    pub fn idle_count(&self) -> usize {
+        self.idle.len()
+    }
+
+    /// Connections opened, connections reused, fetches tried again, so far.
+    pub fn counts(&self) -> (u32, u32, u32) {
+        (self.opened, self.reuses, self.retries)
+    }
+
+    /// The idle connection in slot `j`, if any.
+    fn idle_at(&self, j: usize) -> Option<usize> {
+        let mut i = 0;
+        while i < self.idle.len() {
+            if self.idle[i].slot == j {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// An idle connection that may serve the fetch, if any.
+    fn idle_for(&self) -> Option<usize> {
+        let mut i = 0;
+        while i < self.idle.len() {
+            if self.idle[i].uses < MAX_USES && serves(&self.fetch, self.idle[i].host.as_slice(), self.idle[i].port) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Shuts the idle connection at index `i` and forgets it.
+    fn drop_idle(&mut self, i: usize, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+        if i < self.idle.len() {
+            let gone = self.idle.remove(i);
+            let mut outs = stack.step(Input::Shutdown(gone.slot), frames);
+            told.append(&mut outs);
+        }
+    }
+
+    /// A tick for the idle connections: each grows older, and those idle for `IDLE_TICKS` are
+    /// shut.
+    fn age(&mut self, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+        let old = mem::replace(&mut self.idle, Vec::new());
+        for c in old {
+            if c.ticks >= IDLE_TICKS - 1 {
+                Pool::give(stack, Input::Shutdown(c.slot), frames, told);
+            } else {
+                let Idle { host, port, slot, uses, ticks } = c;
+                self.idle.push(Idle { host, port, slot, uses, ticks: ticks + 1 });
+            }
+        }
+    }
+
+    /// Steps the stack on one input, appending its frames and what it tells.
+    fn give(stack: &mut Stack, i: Input, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) {
+        let mut outs = stack.step(i, frames);
+        told.append(&mut outs);
+    }
+
+    /// One event, as for `Fetch::step` (the caller gives every output in `told` back as an
+    /// `Event::Out`, in order). Events about an idle connection are the pool's; the others go to
+    /// the fetch.
+    pub fn step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status {
+        match &ev {
+            Event::Out(Output::Data(j, _)) => match self.idle_at(*j) {
+                Some(i) => {
+                    self.drop_idle(i, stack, frames, told);
+                    return Status::Pending;
+                }
+                None => {}
+            },
+            Event::Out(Output::Status(j, _)) => match self.idle_at(*j) {
+                Some(i) => {
+                    self.drop_idle(i, stack, frames, told);
+                    return Status::Pending;
+                }
+                None => {}
+            },
+            Event::Tick => self.age(stack, frames, told),
+            _ => {}
+        }
+        let before = self.fetch.phase;
+        let slot = self.fetch.slot;
+        if before == crate::RECEIVING {
+            match &ev {
+                Event::Out(Output::Data(j, b)) => {
+                    if *j == slot {
+                        if b.len() > 0 {
+                            self.seen = true;
+                        }
+                        self.mirror.feed(b.as_slice());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (ins, st) = self.fetch.decide(ev);
+        self.after(stack, ins, st, before, frames, told)
+    }
+
+    /// What the machine decided: the inputs given to the stack (or served by the pool), then the
+    /// one retry.
+    fn after(&mut self, stack: &mut Stack, ins: Vec<Input>, st: Status, before: u8, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status {
+        let keep = match &st {
+            Status::Done(r) => reusable(&self.fetch, &self.mirror, r, self.uses, self.idle.len()),
+            _ => false,
+        };
+        let mut adopt: Option<usize> = None;
+        for i in ins {
+            match i {
+                Input::Connect(a, p) => {
+                    let found = if self.fresh_only { None } else { self.idle_for() };
+                    match found {
+                        Some(n) => adopt = Some(n),
+                        None => {
+                            self.opened = self.opened.wrapping_add(1);
+                            self.uses = 1;
+                            self.reused = false;
+                            Pool::give(stack, Input::Connect(a, p), frames, told);
+                        }
+                    }
+                }
+                Input::Shutdown(k) => {
+                    if keep && k == self.fetch.slot && self.idle.len() < MAX_IDLE {
+                        let host = wire::bytes::copy(self.fetch.host.as_slice());
+                        self.idle.push(Idle { host, port: self.fetch.port, slot: k, uses: self.uses, ticks: 0 });
+                    } else {
+                        Pool::give(stack, Input::Shutdown(k), frames, told);
+                    }
+                }
+                other => Pool::give(stack, other, frames, told),
+            }
+        }
+        match adopt {
+            Some(n) => {
+                if n < self.idle.len() {
+                    let c = self.idle.remove(n);
+                    self.reused = true;
+                    self.reuses = self.reuses.wrapping_add(1);
+                    self.uses = if c.uses < MAX_USES { c.uses + 1 } else { MAX_USES };
+                    let (ins1, _st1) = self.fetch.decide(Event::Out(Output::Opened(c.slot)));
+                    for i in ins1 {
+                        Pool::give(stack, i, frames, told);
+                    }
+                    let (ins2, st2) = self.fetch.decide(Event::Out(Output::Status(c.slot, State::Established)));
+                    for i in ins2 {
+                        Pool::give(stack, i, frames, told);
+                    }
+                    if self.fetch.phase == crate::RECEIVING {
+                        self.mirror = mirror_start(&self.fetch);
+                        self.seen = false;
+                    }
+                    return st2;
+                }
+                return st;
+            }
+            None => {}
+        }
+        if before != crate::RECEIVING && self.fetch.phase == crate::RECEIVING {
+            self.mirror = mirror_start(&self.fetch);
+            self.seen = false;
+        }
+        match &st {
+            Status::Failed(_) => {
+                if may_retry(&self.fetch, self.reused, self.seen, self.retried) {
+                    match mem::replace(&mut self.again, None) {
+                        Some(f) => {
+                            self.mirror = mirror_start(&f);
+                            self.fetch = f;
+                            self.retried = true;
+                            self.fresh_only = true;
+                            self.reused = false;
+                            self.seen = false;
+                            self.retries = self.retries.wrapping_add(1);
+                            let (ins3, st3) = self.fetch.decide(Event::Start);
+                            for i in ins3 {
+                                match i {
+                                    Input::Connect(a, p) => {
+                                        self.opened = self.opened.wrapping_add(1);
+                                        self.uses = 1;
+                                        Pool::give(stack, Input::Connect(a, p), frames, told);
+                                    }
+                                    other => Pool::give(stack, other, frames, told),
+                                }
+                            }
+                            return st3;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        st
+    }
+}

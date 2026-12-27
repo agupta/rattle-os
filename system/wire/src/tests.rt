@@ -469,6 +469,7 @@ fn coding_code(c: Coding) -> u8 {
         Coding::Gzip => 1,
         Coding::Deflate => 2,
         Coding::Unknown => 3,
+        Coding::Brotli => 4,
     }
 }
 
@@ -500,6 +501,42 @@ fn content_codings() {
     // Transfer-Encoding is not a content coding.
     assert!(coding_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") == 0);
     assert!(coding_in(b"HTTP/1.1 200 OK\r\nContent-Encodings: gzip\r\nContent-Length: 0\r\n\r\n") == 0);
+}
+
+/// The codings the response's headers list (wave 66), as digits (`coding_code`), or [9] if
+/// it does not parse.
+fn codings_in(text: &[u8]) -> Vec<u8> {
+    match parse_http(text) {
+        Ok(r) => {
+            let mut out = Vec::new();
+            for c in crate::coding::content_codings(r.headers.as_slice()) {
+                out.push(coding_code(c));
+            }
+            out
+        }
+        Err(_) => {
+            let mut v = Vec::new();
+            v.push(9);
+            v
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn content_coding_lists() {
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").as_slice() == b"");
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n").as_slice() == &[4u8]);
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: BR\r\nContent-Length: 0\r\n\r\n").as_slice() == &[4u8]);
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n").as_slice() == &[1u8]);
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br\r\nContent-Length: 0\r\n\r\n").as_slice() == &[1u8, 4]);
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate ,gzip,identity\r\nContent-Length: 0\r\n\r\n").as_slice() == &[2u8, 1, 0]);
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip,\r\nContent-Length: 0\r\n\r\n").as_slice() == &[1u8, 3]);
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\nContent-Length: 0\r\n\r\n").as_slice() == &[3u8]);
+    // Two headers are one list, in order.
+    assert!(codings_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nX-A: b\r\ncontent-encoding: br\r\nContent-Length: 0\r\n\r\n").as_slice() == &[1u8, 4]);
+    // `content_coding` still reads `br` as unknown.
+    assert!(coding_in(b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n") == 3);
 }
 
 fn date_is(text: &[u8], t: u64) -> bool {
@@ -641,4 +678,76 @@ fn cookie_lines() {
     hs.push(Header { name: b"sid".to_vec(), value: b"".to_vec() });
     hs.push(Header { name: b"b".to_vec(), value: b"x y".to_vec() });
     assert!(same(cookie_line(hs.as_slice()).as_slice(), b"a=1; sid=; b=x y"));
+}
+
+/// The parse of `bytes` in a mode (wave 66).
+fn parse_mode(strict: bool, head: bool, bytes: &[u8]) -> Result<HttpResponse, HttpError> {
+    let mut p = ResponseParser::with_mode(strict, head);
+    p.feed(bytes);
+    p.finish()
+}
+
+#[test]
+#[partial]
+fn strict_mode() {
+    // Interim responses: skipped in strict mode, their headers dropped; refused otherwise.
+    let r = parse_mode(true, false, b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert!(body_is(&r, 200, b"ok"));
+    match &r {
+        Ok(v) => assert!(v.headers.len() == 1),
+        Err(_) => assert!(false),
+    }
+    assert!(body_is(&parse_mode(true, false, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"), 201, b""));
+    assert!(status_of(&parse_mode(false, false, b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")) == 1004);
+    // An interim response's Content-Length does not frame the final one.
+    assert!(body_is(&parse_mode(true, false, b"HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), 200, b"ok"));
+    // 101: refused in both modes.
+    assert!(status_of(&parse_mode(true, false, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")) == 1004);
+    // Transfer-Encoding and Content-Length together: Malformed in strict mode (chunked wins otherwise).
+    let both: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    assert!(status_of(&parse_mode(true, false, both)) == 1001);
+    assert!(body_is(&parse_mode(false, false, both), 200, b"abc"));
+    // Obs-fold is refused in every mode.
+    assert!(status_of(&parse_mode(true, false, b"HTTP/1.1 200 OK\r\nA: b\r\n folded\r\nContent-Length: 0\r\n\r\n")) == 1001);
+    // At most 100 header lines in strict mode.
+    let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+    let mut j = 0;
+    while j < 100 {
+        many.extend_from_slice(b"A: 1\r\n");
+        j += 1;
+    }
+    let mut more = many.clone();
+    many.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+    more.extend_from_slice(b"\r\n");
+    assert!(status_of(&parse_mode(true, false, many.as_slice())) == 1002);
+    assert!(status_of(&parse_mode(true, false, more.as_slice())) == 200);
+    assert!(status_of(&parse_mode(false, false, many.as_slice())) == 200);
+    // A response to HEAD has no body, whatever its Content-Length says.
+    assert!(body_is(&parse_mode(true, true, b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"), 200, b""));
+    assert!(status_of(&parse_mode(false, false, b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")) == 1003);
+    // Bytes after a complete response: ignored, and recorded.
+    let mut p = ResponseParser::with_mode(true, false);
+    p.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert!(p.is_complete() && !p.has_surplus());
+    p.feed(b"HTTP/1.1 200 OK\r\n");
+    assert!(p.has_surplus());
+    assert!(body_is(&p.finish(), 200, b"ok"));
+}
+
+#[test]
+#[partial]
+fn connection_tokens() {
+    assert!(crate::has_token(b"close", b"close"));
+    assert!(crate::has_token(b"Keep-Alive, CLOSE", b"close"));
+    assert!(crate::has_token(b"a ,  close ,b", b"close"));
+    assert!(!crate::has_token(b"closed", b"close"));
+    assert!(!crate::has_token(b"keep-alive", b"close"));
+    assert!(!crate::has_token(b"", b"close"));
+    let mut hs = Vec::new();
+    hs.push(Header { name: b"Content-Length".to_vec(), value: b"2".to_vec() });
+    assert!(!crate::connection_close(hs.as_slice()));
+    hs.push(Header { name: b"connection".to_vec(), value: b"keep-alive".to_vec() });
+    assert!(!crate::connection_close(hs.as_slice()));
+    hs.push(Header { name: b"Connection".to_vec(), value: b"upgrade, close".to_vec() });
+    assert!(crate::connection_close(hs.as_slice()));
 }

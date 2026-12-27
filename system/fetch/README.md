@@ -470,6 +470,98 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
 - So every write to `/net` is a frame `Stack::step` emitted.
 - The reader thread's reads are not described (`AnyCall`), as in `stack`.
 
+### Wave 66: the modern fetch, persistent connections, header policy
+
+Nothing here changes an existing entry point: `Fetch::new`, `Fetch::new_post`,
+`Fetch::with_request`, `Secure::new`, `Secure::with_request`, `Fetch::step` and `Secure::step`
+keep their signatures, `ensures` and behaviour. A fetch is *modern* only if its caller says so
+(`modern` is false from `new`, `new_post` and `fresh`).
+
+**New API (what `nav` should call to opt in).**
+- `Fetch::modern(self) -> Fetch` and `Secure::modern(self) -> Secure`: the same fetch, made
+  modern. For a page or a script request nav would write `Secure::new(url, params, anchors,
+  now, entropy).modern()` (and `.with_request(verb, ctype, headers).modern()` for one with a
+  verb), then step it exactly as today. A modern fetch: sends `Accept-Encoding: gzip, deflate, br`
+  on https only (plain http keeps `gzip, deflate`); decodes `Content-Encoding: br` and lists of
+  up to `MAX_CODINGS` = 4 codings (`gzip, br`) through `decode_all`, within the same cap; parses
+  strictly (`wire`'s `ResponseParser::with_mode(true, head)`: 1xx other than 101 skipped (100 and
+  103 ignored), 101 refused (`Unsupported`), Transfer-Encoding with Content-Length refused
+  (`Malformed`), at most `MAX_HEADERS` = 100 header lines (`TooLarge`), a HEAD response has no
+  body); and fails (`Http(Malformed)`) if a byte arrives on its connection before its request is
+  written.
+- `fetch::pool::Pool` (plain http only): `Pool::new(fetch, again)`, `Pool::begin(fetch, again)`
+  for the next fetch, `Pool::step(stack, ev, frames, told) -> Status` in place of
+  `Fetch::step`, `Pool::fetch()`, `Pool::idle_count()`, `Pool::counts() -> (opened, reused,
+  retried)`. `again` is a copy of the fetch to retry with (`None`: never retried). A connection is
+  kept after a response only if `pool::reusable` (`specs.reusable`): the fetch is modern and
+  plain, the response ended by its framing (Content-Length, chunked, or no body: 204, 304,
+  HEAD), no byte came after it (`has_surplus` false), no `Connection: close`, fewer than
+  `MAX_USES` = 100 requests on it, fewer than `MAX_IDLE` = 4 idle connections. An idle
+  connection serves only the same host and port (`serves`), and is dropped after `IDLE_TICKS`
+  = 25 ticks or when the server closes it. A fetch on a reused connection is retried once on a
+  fresh connection only if `may_retry`: the connection was reused, no response byte came, it was
+  not retried already, and the method is idempotent and not a POST (`retryable`: GET, HEAD,
+  DELETE; PUT, which carries a body, is not). nav would keep one `Pool` per browser session for plain http fetches made modern
+  (`Pool::new(Fetch::new(url, params).modern(), Some(copy))`), and step it instead of the fetch.
+  https fetches keep using `Secure` (no reuse: see below).
+- `fetch::policy`: `retry_after(headers, now)` (Retry-After as seconds to wait),
+  `end_to_end(headers)` (hop-by-hop headers and those a Connection header lists dropped),
+  `referer(from, to)` (strict-origin-when-cross-origin), `origin_for(post, verb, from)` (Origin
+  on methods other than GET and HEAD), `location_fragment(from, loc)` (a Location without a
+  fragment keeps the old URL's). `fetch::cache::fresh_life`, `current_age`, `fresh_left`
+  (RFC 9111 4.2 with a heuristic of 10% of Date minus Last-Modified, at most `HEURISTIC_MAX`
+  = 86400 s). Each is proved equal to its spec; the machine and `Cache` do not call them.
+
+**Theorems.**
+- `attribution` (`lemmas/Attribution.antt`, statement `Attributed` in `specs/Trace.antt`): for
+  a modern fetch that holds no connection, and any trace of events `evs ++ [d]` after which it
+  is `Done r`, the trace splits as `A0 ++ A1a ++ w ∷ A1b ++ [d]` where the fetch took its
+  connection k up at the end of `A0` (`Taken`), held k throughout (`Held`), no byte arrived on k
+  in `A1a ++ [w]`, `w` is the event on which the fetch wrote its request on k (`Sent`: its only
+  input is `Write k` of the request's bytes), and `r` is the response parsed (in the fetch's
+  mode) from exactly the bytes that arrived on k after the write (`bytes k (A1b ++ [d])`),
+  decoded. So a response is attributed to a request only if it came on the connection the request
+  was written to, after it, and the connection had no unread byte before; else the fetch fails.
+- Request bytes, restated (`specs/Props.antt`). Old: "the request is `write_request` of GET,
+  the host, the path, `User-Agent: rattle-os`, `Accept-Encoding: gzip, deflate`, …". New: the
+  same with `Accept-Encoding: ae_for (asks_br f)`, where `asks_br f = f.modern && is_https
+  f.transport`. The old wording is kept word for word as `sent_request_w40` and
+  `sent_request_w17`, with `sent-w40`, `plain-w17` (equal when `asks_br f ≡ false`),
+  `plain-no-br` and `old-no-br` (a plain fetch, and one not made modern, never ask for `br`) and
+  `plain-w40`.
+- `SecureDone` (the padlock theorem for a `Done`), restated: old, "`D` is a prefix of the
+  session's data and `r` is `parse_http D` with its body decoded"; new, "`r` is `finish (feed
+  (start_with st h) D)` with `ModeOk modern st h` (the old mode, where it is `parse_http D`,
+  unless modern), its body decoded by `decode_all`". `secure-done-old` gives the old wording for
+  a fetch not made modern. Fetch's `answer` likewise reads `specs.parse_from`; `parse-from-old`
+  gives the old.
+- `decode-all-limited` (a decoded body is within the cap), `decode-all-old` (one coding decodes
+  as before), `heuristic-bounded`, the redirect table (`redirect-keeps`, `redirect-303-head`,
+  `redirect-303-get`, `redirect-post-get`, `redirect-post-307`, `redirect-limit`: 301/302/307/308
+  keep the method, 303 makes all but HEAD a GET, a POST becomes a GET, 307/308 after a POST are
+  not followed, at most 5 hops), `referer-downgrade` and `referer-cross`.
+
+**Only tested.** `Pool::step` has no `ensures`: that it hands the fetch every stack output on its
+connection, keeps connections only when `reusable` says so, and retries only when `may_retry`
+says so, is tested (`pool_keeps_and_reuses`, `pool_drops_and_retries`, and `tests/keep.py` on
+the nucleus: 18 requests on 7 connections checked byte for byte with the connection they came
+on, keep-alive across Content-Length, chunked and 204, br and `gzip, br` bodies made by node's
+zlib, 103 Early Hints, HEAD, a smuggled second response (answered from the first, connection
+dropped), a server closing a kept connection at the next request (GET retried once on a fresh
+connection; POST not, `Http(Truncated)`), Transfer-Encoding with Content-Length
+(`Http(Malformed)`), `Connection: close`, an idle connection closed by the server). The
+attribution theorem covers each fetch the pool drives, as a trace of machine events.
+
+**Not done: TLS session reuse.** A `Secure` fetch still opens its own connection. The obstacle:
+`Secure`'s struct invariant (`Bound`/`LiveAhead`) and `SecureDone` say the session's received
+data is `D ++ E` with `D` the bytes this fetch's parser read since the session started, so a
+second fetch on the same session would need them restated with a prefix `P` (the earlier
+responses' bytes), the session moved out of one `Core` into the next one with the anchors and
+time kept equal, and the step functions (`op`, `feed`, `events`, and their lemmas in
+`lemmas/Secure.antt`) re-proved over the new invariant; the per-connection padlock theorem
+(same host, same validation result for every reuse) would follow from `Anchored` and the
+server-name clause carried across. This wave did not change `Secure`'s invariant.
+
 ## What is only tested
 
 - **Unit tests** (`src/tests.rt`, `src/decode_tests.rt`, `tools/rbuild test //fetch:all`, 17
@@ -710,7 +802,7 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
 
 - **Wave 40, not done.** 1xx responses are refused (`wire`'s `end_headers`: `Unsupported`), not
   skipped; HEAD has no framing (nav refuses it); both would change `wire`'s parser spec, which
-  this wave does not change. Header limits are `wire`'s (a line at most 8192 bytes, status line,
+  this wave does not change. (Wave 66: both done for a fetch made `modern`; see above.) Header limits are `wire`'s (a line at most 8192 bytes, status line,
   headers and trailers at most 65536 bytes together), with no separate count limit. Redirects:
   nothing new (up to 5, which also stops loops; `https:` to `http:` is followed for a page, which
   then loses the padlock, and refused for a script's request by nav). Keep-alive is not done:
@@ -773,3 +865,14 @@ the machine's own `request`, which the mutation changed too. `InputOk` now names
 Not caught by any theorem: a change to `specs.ipv4_literal` together with the code (for example
 parts up to 256). `InputOk` states a literal address in terms of `ipv4_literal`, which is checked
 against intent only by reading it and by the `dotted_quads` test.
+
+Wave 66 mutations (spec and code changed together unless said):
+
+| Mutation | Build | Failed at |
+|---|---|---|
+| No failure on bytes before the request (OPENING data fed to the parser) | fails | `quiet-opening` (`lemmas/Attribution.antt`), `machine-answer` |
+| `br` decoded with no bound (`Some (b ++ b)`) | fails | `with-limited` (Brotli case), under `decode-all-limited` |
+| `br` asked for on plain http too (`asks_br f = f.modern`) | fails | `plain-no-br` (it first **passed**: the restated request theorems are parametric in `asks_br`; `plain-no-br`, `old-no-br` were added) |
+| Pool keeps a connection with bytes after the response (no `surplus` test) | proofs pass | `tests/keep.py`: after-smuggle on connection 1, 6 connections, not 7 (no theorem about `Pool`) |
+| Strict mode accepts Transfer-Encoding with Content-Length (`wire`) | proofs pass | `wire` test `strict_mode` (no theorem names the refusal) |
+| Referer sent from https to http | fails | `referer-downgrade` |
