@@ -461,6 +461,76 @@ stated where those exist):
 Recursion sizes of the `drive` cycle were rescaled from `16 f + k` to `32 f + 2k` (driver
 `32 * fuel`) to make room for `row_one_go` and `nest_go`.
 
+## Wave 65 (flex): what changed
+
+**Flexbox** (CSS Flexible Box Layout §9). `Style.display` gains **12 flex** and **13
+inline-flex**; `Ext` gains (with `Ext::initial()` values, so every existing input keeps its
+meaning) `flex_dir` (0 row, 1 row-reverse, 2 column, 3 column-reverse), `flex_wrap` (0 nowrap, 1
+wrap, 2 wrap-reverse), `justify` (0 flex-start, 1 flex-end, 2 center, 3 space-between, 4
+space-around, 5 space-evenly), `align_items` (0 stretch, 1 flex-start, 2 flex-end, 3 center, 4
+baseline), `align_self` (0 auto, else `align_items`' code + 1), `align_content` (0 stretch, 1
+flex-start, 2 flex-end, 3 center, 4 space-between, 5 space-around, 6 space-evenly), `grow`,
+`shrink` (hundredths: `shrink` 100 initially, the others 0), `basis` (`Len`: 0 auto, 1 px, 2 %,
+3 content), `order` (`i32`), `row_gap`, `col_gap` (`Len`). A flex container is laid out by
+`drive`'s **mode 2** (`specs.flex`, `src/flex.rt`): block-level (`kind_of` 4, as a table) or
+inline-level (`kind_of` 5, as an inline-table: a token in the line, shrink-to-fit without the
+minimum: min(available, max-content), clamped).
+
+The algorithm (`specs/Compose.antt`, section "Flexbox", one spec function per code function):
+
+- **Items** (`fx_scan`): each child element is an item; each run of consecutive text and inline
+  items that is not all white space is an anonymous item; `display: none` children are skipped;
+  absolutely positioned children are out of flow (laid out at the content box's corner, their
+  own offsets as positioned boxes elsewhere).
+- **Base and hypothetical sizes** (`fm_row`, `fm_col`): `flex-basis` px/% (of the inner main
+  size; % of an indefinite height counts as content), else `width`/`height`, else the content
+  (row: the max-content width `fi_maxc`, a nested row flex container's items side by side, others
+  their lines unbroken; column: the item laid out at its cross size). `box-sizing` is honoured
+  (`content_of`). The **automatic minimum** (`min-width: auto`): for an item with `overflow`
+  visible, min(min-content, specified width, max) where the min-content width is the item laid
+  out at width 0 (a nested flex container measured as block flow: a simplification); with
+  `overflow` not visible, 0. Hypothetical size = base clamped to [min, max].
+- **order** (`fx_sort`): a stable insertion sort by `order`.
+- **Lines** (`fx_lines` = **`specs.flex_lines`**): single-line for nowrap; else greedy: an item
+  starts a new line when the outer hypothetical sizes and gaps would exceed the inner main size
+  (a line holds at least one item).
+- **Resolving flexible lengths** (`fx_resolve` = **`specs.resolve_flex`**, §9.7): per line, grow if
+  the outer hypothetical sizes and gaps are below the inner main size, else shrink; freeze
+  inflexible items (factor 0, or hypothetical size on the wrong side of the base); loop at most
+  n + 1 times: free space = inner size minus the outer sizes (frozen: target, else base); if the
+  unfrozen factors sum below 1 (100), at most that fraction of the initial free space; each
+  unfrozen item's share is `free × factor / Σ factors` rounded down (shrink: factor = shrink ×
+  base), **the last unfrozen item takes the leftover pixels** (`free − Σ others' shares`); clamp
+  to [min, max]; freeze all if the total violation is 0, else the min (positive total) or max
+  (negative total) violators. Integer arithmetic saturating at 2^40.
+- **Main axis** (`fx_mpos`): auto margins share positive free space equally (rounded down), else
+  `justify-content` (space-between/around/evenly rounded down; negative free space packs at the
+  start); reverse directions mirror positions in max(inner size, used).
+- **Cross axis**: each item laid out at its used main size gives its cross size (`fx_hcc`); a
+  single-line container's line is the container's inner cross size (its height if definite, else
+  the items' largest outer cross size, clamped); `align-content` for multi-line (stretch shares
+  the free space, the last line taking the remainder); `align-self` per item: stretch (cross size
+  auto, no auto cross margins: the line's size minus margins, clamped), flex-start, flex-end,
+  center, **baseline as flex-start** (not done); auto cross margins centre or push.
+  wrap-reverse mirrors the lines.
+- **Placing** (`fl_go`): each item is laid out by nested layout as a block formatting context at
+  its used size (main × cross, as inline-blocks and cells are: `fi_root`), its frags moved into
+  place (`add_sub`); a stretched item's definite height makes its children's % heights resolve.
+  Nested flex containers are items laid out by mode 2 in turn.
+
+Simplifications, beyond those above: negative free space counts as 0 for alignment (items
+overflow at the end); `relative` positioning on flex items is ignored; tables as flex items are
+laid out as blocks; a positioned or floated flex container lays its children out as block flow;
+right_of (an inline-flex's width as a token) may include overflowing items; an abs child's
+containing block is the container's content box.
+
+**Text order** (`covered`): `specs/Visible.antt`'s `flex_text` gives a flex container's text as
+its items' run texts **in document order**, not `order` order (an anonymous item's text at its
+place, a nested flex container's recursively, an absolute child's in place): `fl_go` appends the
+items' nested layouts in that order (it walks the scan, not the sorted list), and screen readers
+and selection follow the DOM in browsers too. `layout_full-text` and `words` (wave 63) cover flex
+containers, so render's `covered` holds on flex pages without premise.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -564,9 +634,33 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   fpick`. `Console`: `width ≡ cwidth`, `vmet` the console metrics. Every `GlyphMask` either one makes
   satisfies `fits` (`length alpha ≡ w · h`).
 
+- Wave 65 (flex): every function of `src/flex.rt` equals its spec function; `flex_el`'s returns
+  (`flex-flex_el-returns`, `proofs/Flex.antt`: the code is `fe_1` .. `fe_9`, the spec's
+  pipeline); `fx_resolve` clauses **`named`** (`result ≡ specs.resolve_flex xs lines im g`, the
+  brief's name for §9.7) and **`clamped`** (`specs.clamped xs result ≡ true`: one size per item,
+  each at least the item's min main size and at most max(min, max): theorem `cm-clamped`);
+  `fx_lpos` clause **`lines`** (`specs.lines_apart result.0 result.1 ≡ true`: the lines' cross
+  positions p and sizes s, in logical order, have p[k + 1] ≥ min(p[k] + s[k], 2^40), i.e. the
+  lines do not overlap on the cross axis below 2^40; `wrap-reverse` mirrors them afterwards, not
+  covered: theorems `ap-snoc`, `end-snoc`, `lp-inv` over `lpl_go`'s fold, `lp_loop` clause
+  `apart`);
+  `fx_lines ≡ specs.fx_lines` (= `specs.flex_lines`); `layout_full`'s `text` and `words` on flex
+  pages (`flex-t`, `flex-vt` and the `fl_go`/`fe_9`/`flex_el` lemmas in `lemmas/Full.antt`,
+  `lemmas/Text.antt`).
+
 Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's level is a forest
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
+
+### The theorems' wording, wave 63 → wave 65
+
+| clause | wave 63 | wave 65 |
+|---|---|---|
+| `layout_full`: first clause | `result ≡ specs.layout_full …` | unchanged in wording; `specs.layout_full` now lays out displays 12/13 by mode 2 (`specs.flex`); pages without them are laid out as before |
+| `layout_full`: text, words | as stated | unchanged in wording; `visible_full` gains `flex_text` (a flex container's text, items in document order) |
+| `fx_resolve`: named, clamped | did not exist | `result ≡ specs.resolve_flex …`; `specs.clamped xs.now result ≡ true` |
+| `fx_lpos`: lines; `lp_loop`: apart | did not exist | `specs.lines_apart result.0 result.1 ≡ true` |
+| every other clause | as stated | unchanged |
 
 ### The theorems' wording, wave 59 → wave 63
 
@@ -714,6 +808,32 @@ formatting context's root).
   beside floats, the page height, the caption's centring) is tested: model and demo identical on
   seeds 1-60 and 1000000-1000199 (0 of 189803 frags differ), and the corpus pages against headless
   Chrome (`file://`, contact sheet in the wave's scratch directory).
+- **Wave 65 (flex), only tested (no theorem)**: (a) that a line's frozen outer sizes and gaps sum
+  to the inner main size when it flexes and no clamp binds; (c) that the items of a line do not
+  overlap on the main axis and are in `order` order; and of (d) the mirrored `wrap-reverse`
+  positions (the logical ones are proved: `lines`). `model/props.py` checks (a), (c), (d) and
+  `clamped` on every flex container of the random
+  pages, the premise of (a) stated on the result: free space not 0, the factors of the needed
+  direction summing to at least 1, every item strictly between its min and max or inflexible at
+  its base size, nothing saturated at 2^40; seeds 2000000-2000999: no violation in 30178 items
+  (min/max), 19275 adjacent pairs (order), 12292 adjacent pairs on a line (overlap), 6983
+  adjacent lines, 3629 lines meeting (a)'s premise. (c) would take `lines`' method on
+  `fx_mpos`'s `mp_step` fold (auto-margin shares, `justify` offsets, then the reverse mirror
+  `m_rev`, which needs max(inner, used) ≥ every end); (a) needs the freezing loop's last round
+  (no violation, every unfrozen item takes its share, the last one the leftover) as an invariant
+  of `r_iter` through `rd_1`..`rd_4`'s saturating sums: not done in the time.
+  - `model/model.py` ports `flex` (`flex_el`, `fx_scan` … `fx_places`); `model/check.py` on the
+    demo's random pages from seed 2000000 on (flex and inline-flex containers of 1-5 items: flex
+    items with random grow/shrink/basis/order/align-self, absolute items, text runs, images,
+    nested flex containers; random direction, wrap, justify, align-items/-content, gaps and
+    heights): seeds 2000000-2000239 identical byte for byte, and seeds 1-40, 1000000-1000039 still
+    identical.
+  - Unit tests `w65_row` (grow shares: 97/113/90 px), `w65_shrink_min` (shrink, a binding
+    min-width), `w65_wrap` (wrap, wrap-reverse, row gap), `w65_column` (column stretch, a sticky
+    footer), `w65_align` (justify center with a gap, align center, space-between, an auto margin,
+    stretch, row-reverse), `w65_nested_order` (a nested column container, `order: -1`, the text
+    in document order).
+  - render's corpus pages 25-32 against headless Chrome (render's README).
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
@@ -778,7 +898,7 @@ formatting context's root).
   join its parent's top; `min-height` does not stop a parent/last-child collapse.
 - Overflow: every non-visible value clips like hidden (no scrolling, no scrollbars); that each
   operation lies inside its clip window is only tested.
-- Outside list markers, opacity, border-radius (`Ext` fields nothing reads yet); flex, grid;
+- Outside list markers, opacity, border-radius (`Ext` fields nothing reads yet); grid;
   justify; hyphenation or breaking inside words; % heights against auto heights (treated as auto);
   min/max sizes of images.
 - Vertical containment: a child may extend below its parent when the parent's height is fixed;
@@ -788,6 +908,14 @@ formatting context's root).
 - The demo's I/O is only proved safe.
 
 ## Mutation checks
+
+Wave 65 (each built with `tools/rbuild build //boxes:boxes`, then reverted and the file touched):
+
+| mutation | theorem | how the build failed |
+|---|---|---|
+| F1: `cm` (code and spec) takes max(min, size) without the max clamp | `clamped` | `grind` in `cm-clamped` (`proofs/Flex.antt`) finds no proof |
+| F2: `lp_v` (code and spec) advances by the gap only, not the line's size | `lines` | `lp-inv`: the step's stated end bound no longer matches `lp_step` |
+| F3: `r_sh` (code only) gives the last unfrozen item half the leftover | `fx_resolve ≡ specs.resolve_flex` (via `r_sh ≡ specs.r_sh`) | `flex-r_sh` returns goal not proved |
 
 Wave 44: each mutation changed the code and its spec together (so code ≡ spec still held) and
 the build was run; each failed in the theorem it targets, then the change was reverted:

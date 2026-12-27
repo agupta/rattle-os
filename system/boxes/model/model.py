@@ -2739,6 +2739,20 @@ def fi_root(s, w, h):
 
 
 def fi_maxc(items, tx, w, it):
+    if it.el and isflex(it.s) and it.e.flex_dir < 2:
+        m, n = 0, 0
+        for x in fx_scan(items, it.lo, close_of(items, it.lo, it.hi), it.s):
+            if x.abs:
+                continue
+            o = fa(fa(fi_maxc0(items, ts_of(it.s, it.e), w, x), fi_hp(x)),
+                   fa(fi_mg(x, x.s.margin_left, w), fi_mg(x, x.s.margin_right, w)))
+            m = fa(fa(m, 0 if n == 0 else px_of(it.e.col_gap, sat(w))), o)
+            n += 1
+        return m
+    return fi_maxc0(items, tx, w, it)
+
+
+def fi_maxc0(items, tx, w, it):
     if it.lo < it.hi <= len(items):
         if it.el:
             return fit_w(ts_of(it.s, it.e), sat(w), items[it.lo + 1:it.hi])
@@ -3156,6 +3170,53 @@ def fx_places(c, xs, t, mp, hcc, lines, lps, lsz, ic, n):
     return ps
 
 
+# Wave 65's flex theorems checked on every flex container the model lays out (props.py): None
+# (off) or a dict counting the cases checked and the violations.
+PROPS = None
+
+
+def flex_props(c, xs, lines, t, mp, lps, lsz, im):
+    P = PROPS
+    for j, x in enumerate(xs):
+        P['minmax'] += 1
+        if not (x.mn <= t[j] <= max(x.mn, x.mx)):
+            P['bad_minmax'] += 1
+    for j in range(len(xs) - 1):
+        P['order'] += 1
+        if xs[j].it.e.order > xs[j + 1].it.e.order:
+            P['bad_order'] += 1
+    for a, b in lines:
+        u = gaps(c.g, a, b)
+        for j in range(a, b):
+            u = fa(u, fo(t[j], xs[j]))
+        if u >= F40:
+            continue
+        for j in range(a, b - 1):
+            x, y = xs[j], xs[j + 1]
+            P['overlap'] += 1
+            if not c.rev:
+                ok = fa(fa(fa(mp[j], t[j]), x.pp), x.me) <= sub(mp[j + 1], y.ms)
+            else:
+                ok = fa(fa(fa(mp[j + 1], t[j + 1]), y.pp), y.ms) <= sub(mp[j], x.me)
+            if not ok:
+                P['bad_overlap'] += 1
+                if P.get('show', 0) > 0:
+                    P['show'] -= 1
+                    print('overlap', c.rev, c.e.justify, im, [(mp[k], t[k], xs[k].pp, xs[k].ms, xs[k].me, xs[k].mas, xs[k].mae) for k in range(a, b)])
+        sh = fa(sum_hyp(xs, a, b), gaps(c.g, a, b))
+        gr = sh < im
+        fac = [(xs[j].fg if gr else xs[j].fs) for j in range(a, b)]
+        if sh != im and sum(fac) >= 100 and all(
+                (xs[j].mn < t[j] < xs[j].mx) or (fac[j - a] == 0 and t[j] == xs[j].base == xs[j].hyp) for j in range(a, b)):
+            P['sum'] += 1
+            if u != im:
+                P['bad_sum'] += 1
+    for k in range(len(lps) - 1):
+        P['lines'] += 1
+        if fa(lps[k], lsz[k]) > lps[k + 1]:
+            P['bad_lines'] += 1
+
+
 def flex_el(items, lo, e, cw, vh, s, ex, ss, fuel):
     its = fx_scan(items, lo, close_of(items, lo, e), ss)
     c = fl_ctx(items, lo, cw, s, ex, its)
@@ -3177,6 +3238,8 @@ def flex_el(items, lo, e, cw, vh, s, ex, ss, fuel):
     lcs = fx_lcs(c, xs, hcc, lines)
     ic = (c.ih if c.ihd else hclamp(c.s, False, 0, sat(lsum(c.cg, lcs)))) if c.row else c.iw
     lps, lsz = fx_lpos(c, lcs, ic)
+    if PROPS is not None:
+        flex_props(c, xs, lines, t, mp, lps, lsz, im)
     ps = fx_places(c, xs, t, mp, hcc, lines, lps, lsz, ic, len(its))
     l = empty()
     l.boxes.append(blank_box())
