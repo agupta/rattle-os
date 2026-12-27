@@ -130,6 +130,8 @@ difference.
    of HTML §15) and boxes (tables): `bgcolor`, `width="85%"`, `<center>` around a table, quirks
    mode's text-align reset for tables. Hacker News loses its orange bar and every row is centred.
    Pages: HN (and most old-style pages). Reproduction: `hn-table-attrs.html`.
+   **Fixed in wave 72 (hn)**: render's presentational hints (`system/render/README.md`) and boxes'
+   fixed-width columns; the reproduction now matches Chrome up to fonts.
 8. **`media` attribute of `<link>`/`<style>` ignored** — render (`page_sheets`, `sheet_links`) and
    nav (it fetches the sheet). w3.org's `media="print"` sheet restyles the screen. Pages: 1.
    Reproduction: `media-print.html`.
@@ -145,6 +147,8 @@ difference.
 11. **Link underline broken at spaces** — render/boxes. A link's or span's `text-decoration` is
     drawn under each word, not under the spaces between them, so a multi-word link looks like
     several. Every page with links (cosmetic). Reproduction: `link-underline-gaps.html`.
+    **Fixed in wave 72 (hn)**: boxes' painter draws the lines across the gaps of a run
+    (`system/boxes/README.md`).
 12. **No bidi and no font fallback** — boxes/render/font. `dir=rtl` Arabic is laid out left to
     right and left-aligned; Chinese is a row of empty boxes (no face covers CJK). example.com/org.
     Reproduction: `rtl-cjk.html`.

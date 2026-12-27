@@ -140,6 +140,52 @@ the box3 reading (`ua_s3`, `mk_sheet w t = record { rules = parse_b3w w t }`; wa
 `computed_box`). `ua_sheet` is unchanged (`parse_bw`, `ua_s`), but `ua_text` gained the
 `table{border-spacing:2px}` rule.
 
+## Wave 72 (hn): presentational hints
+
+HTML attributes that browsers turn into CSS (HTML §15 "Rendering": `bgcolor`, `width`, `align`,
+`cellpadding`, `<center>`, …) now style the page. `hints_text(&dom)` (`src/hints.rt`, spec
+`specs/Hints.antt`) writes one CSS rule per distinct hinted attribute value, of the form
+`:where(TAG[NAME="VALUE"])SUFFIX{DECLARATIONS}` (the suffix reaches a table's or row's cells, or
+an element's children), and `page_sheets` places that sheet right after the UA sheet and before
+the page's sheets. css's cascade puts every sheet after the first at author level, and `:where()`
+has specificity 0, so a hint is what §15.3 says it is: an author-level declaration of
+specificity 0 that every page rule beats. Duplicate rules are written once.
+
+Mapped (the header of `specs/Hints.antt` has the full list): `bgcolor` with HTML's legacy colour
+parsing (`hlegacy`: named colours, `#rgb`, and the "chucknorris" algorithm for anything else;
+`transparent` and blank values give nothing); `width`/`height` (non-zero px or %); `align` on
+tables (float or auto margins), images, `hr`, cells, divs, rows and headings; `valign` on cells
+and from rows and row groups; `nowrap`; `cellspacing` (border-spacing) and `cellpadding` (padding
+of the table's own cells); `border` on tables, their cells and images; `hspace`/`vspace`;
+`font color/face/size`; `hr color/noshade`; `br clear`; list `type`; `pre wrap`; body text/link
+colours and margins. Always: the children of `center` get auto side margins (Chrome's
+`-webkit-center`). In quirks mode (dom's flag) tables do not inherit font and text-align
+(`table{…:initial}`, §15.3.9). A value is copied into a rule only if it holds no byte that could
+end the string or the rule (`hok`), so a page cannot inject CSS through an attribute.
+
+Not mapped: `background` images, `dir`, `hr size`, table `frame`/`rules`, `col span`.
+
+API: `hints_text(dom) -> Vec<u8>` (the sheet text), `hints(tag, attrs)` (one element's rules),
+`ahints` (one attribute's), `hlegacy(value) -> Option<u32>` (a legacy colour). css gained
+`named_colour` (its named-colour table, public).
+
+Proved: every function of `src/hints.rt` ≡ its spec in `specs/Hints.antt` (loops by invariants in
+`proofs/Invariants.antt`), and `page_sheets`' `ensures`.
+
+Restated meaning: `page_sheets`' `result ≡ specs.page_sheets dom.nodes dom.shape dom.quirks ext
+imps w` now reads `ua_s3 ∷ mk_sheet w (hints_text ds s q) ∷ asm w imps (page_texts ds s ext)`:
+one more sheet, the hints, in second place (wave 65: `ua_s3 ∷ asm …`), and the dom's quirks flag
+is an argument.
+
+Tested (`src/tests.rt`): `wave72_legacy_colours` (named, short hex, odd lengths, the
+"chucknorris" family, overlong values), `wave72_hint_rules` (exact rule texts; zero widths and
+unsafe values give nothing), `wave72_hints_lay_out` (a 50% table in `center` laid out centred
+with its `bgcolor` and a cell's). Compared with headless Chrome (network blocked) on a saved copy
+of news.ycombinator.com at 720 and 1024 px and on `tests/realweb/hn-table-attrs.html`: the orange
+header bar, the #f6f6ef 85% table centred, left-aligned stories and right-aligned ranks match.
+
+Mutation check: see the end of this section's list in "Mutation checks".
+
 ## Proved (code ≡ spec, and theorems about the spec)
 
 Every function in `src/` is total (`#![total]`) and proved free of overflow and out-of-bounds
