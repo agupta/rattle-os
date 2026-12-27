@@ -1234,8 +1234,8 @@ def interact(rig, server, tls, check):
     rig.move(1016, 758)
     rig.quiet(1.5)
     VARIANTS["/state.html?focus"] = sv(d=b" style=\"background:#d0f0d0\"")
-    check(check_dump(rig, "focus", "/state.html?focus", st, False, True, False, status=b"typing: Enter submit  Esc stop  Backspace erase", focus="n", typing=True),
-          "dump focus: the field focused by a click (input:focus, the ring, the caret)")
+    check(check_dump(rig, "focus", "/state.html?focus", st, False, True, False, status=b"typing: Enter submit  Esc stop  Backspace erase", focus="n"),
+          "dump focus: the field focused by a click (input:focus, the ring; an empty field shows no caret)")
     # :visited: the plain page (this origin) visited, then back; the https page (another origin)
     # was visited too but its link does not show it.
     rig.keys(["esc"])
