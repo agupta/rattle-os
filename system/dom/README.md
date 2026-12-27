@@ -593,6 +593,16 @@ old definition. Every `Agrees` theorem is still proved, unchanged in statement.
   `script_net`'s `padlock`/`refused`/`marks`, `run_one`'s `ran`, …) are untouched and still
   proved.
 
+### Wave 67 (interact): the wheel
+
+The prelude's kind 9 (`WheelEvent`) now carries the wheel: `deltaY` (pixels, positive towards the
+end of the page: the browser passes the distance and whether the wheel turned up), `deltaX` 0,
+`button`/`buttons` 0, besides the mouse coordinates (`more` = x, y, px, up). nav fires it as
+`wheel` (bubbles, cancelable: `Session::script_wheel`); a canceled one does not scroll. Only
+tested (tests/gweb.py `interact`: a page's listener logs `wheel 1 48` and `wheel 2 -48` and its
+`preventDefault` keeps the page still). No selection surface for scripts (`getSelection`,
+`selectionStart`/`End`, `select()`): not done in wave 67.
+
 ### Wave 57 (events): events proper, input, history, geometry
 
 **API (additions).** `fire_event(e, x, kind, typ, bubbles, cancelable, ..)` makes an event in the

@@ -17,7 +17,7 @@
 //! writes to `/net` are those `Stack::step` emitted (`turn`, `fetch_turn`).
 
 use boxes::FontSet;
-use browse::{Browser, Chrome, Input, MouseDecoder, BAR_H};
+use browse::{Browser, Chrome, Input, MouseDecoder, BAR_H, SB_W, TAB_H};
 use chan::{channel, Receiver, Sender};
 use fetch::{Event, Params};
 use gfx::{to_bgrx, Surface};
@@ -83,6 +83,10 @@ enum Message {
     /// (Wave 57) Scancodes from the keyboard, decoded by the main thread (`G::keymap` for the
     /// bytes the browser takes, `G::kev` for the page's key events).
     Scan(Vec<u8>),
+    /// (Wave 67) The wheel turned: down (towards the end of the page) or up, by so many steps.
+    Wheel(bool, usize),
+    /// (Wave 67) The middle button went down with the pointer at (x, y).
+    Middle(usize, usize),
     /// A frame from the network card.
     Frame(Vec<u8>),
     /// About `TICK_MS` passed.
@@ -756,6 +760,32 @@ fn toggle_bookmark(s: &mut Session)
     say(line.as_slice());
 }
 
+/// (Wave 67) Writes all of `bytes` at `at`, looping over short writes: the nucleus cuts a disk write
+/// at a 64 KiB window's end, so a record that crosses one comes back short. False after an error
+/// or a write of nothing.
+fn write_all_at(disk: u32, bytes: &[u8], at: usize) -> bool
+    always io { ⊤ }
+{
+    let mut rest = bytes;
+    let mut offset = at;
+    while rest.len() > 0 {
+        let answer = linux::pwrite64(disk, rest, offset);
+        if answer <= 0 {
+            return false;
+        }
+        let count = answer as usize;
+        if count > rest.len() {
+            return false;
+        }
+        rest = rest.split_at(count).1;
+        offset = match offset.checked_add(count) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
+    true
+}
+
 /// Saves the profile if it changed since it was last written (`Persist::save_bytes`): the file,
 /// then a root directory that binds it, then the root, each record in two synced writes
 /// (`profile::save_plan`). Logs `gweb: profile saved N bytes (WHY)`, or why it failed (and saves
@@ -792,10 +822,7 @@ fn save_profile(s: &mut Session, n: &mut Net, why: &[u8])
     let plan = profile::save_plan(end, bytes.as_slice(), dir_bytes.as_slice());
     for op in plan {
         let ok = match op {
-            DiskOp::Write(at, data) => {
-                let written = linux::pwrite64(disk, data.as_slice(), at as usize);
-                written >= 0 && written as usize == data.len()
-            }
+            DiskOp::Write(at, data) => write_all_at(disk, data.as_slice(), at as usize),
             DiskOp::Sync => linux::fsync(disk) == 0,
         };
         if !ok {
@@ -905,6 +932,7 @@ fn mouse(device: File, sender: Sender<Message>)
 {
     let mut device = device;
     let mut decoder = MouseDecoder::new();
+    let mut middle = false;
     let mut buffer = [0u8; CHUNK];
     loop {
         let count = match Logged::read(&mut device, &mut buffer) {
@@ -916,12 +944,29 @@ fn mouse(device: File, sender: Sender<Message>)
             return;
         }
         for &byte in buffer.split_at(count).0 {
+            // (Wave 67) A wheel byte between packets (`MouseDecoder::wheel`); `feed` drops it.
+            match decoder.wheel(byte) {
+                Some((down, steps)) => {
+                    if steps > 0 && sender.send(Message::Wheel(down, steps)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                None => {}
+            }
             match decoder.feed(byte) {
                 Some((x, y, click)) => {
                     if sender.send(Message::Pointer(x, y, click, decoder.left())).is_err() {
                         let _rest = sender.close();
                         return;
                     }
+                    // (Wave 67) The middle button going down.
+                    let m = decoder.middle();
+                    if m && !middle && sender.send(Message::Middle(x, y)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                    middle = m;
                 }
                 None => {}
             }
@@ -994,6 +1039,383 @@ const H: usize = 768;
 const VIEW_H: usize = 712;
 const LINE: u32 = 40;
 const PAGE_STEP: u32 = 672;
+
+/// (Wave 67) A page's step: the viewport's height less a line (`PAGE_STEP` without a horizontal
+/// scroll bar).
+fn page_step(g: &G) -> u32 {
+    (view_h(g) as u32).saturating_sub(LINE)
+}
+
+/// (Wave 67) Scrolls to y; a jump of more than two lines is drawn at half way first (`serve`).
+fn glide_to(g: &mut G, y: u32) {
+    let d = if y > g.scroll { y - g.scroll } else { g.scroll - y };
+    if d > 2 * LINE {
+        g.glide = Some(y);
+        g.scroll = if y > g.scroll { g.scroll + d / 2 } else { g.scroll - d / 2 };
+    } else {
+        g.glide = None;
+        g.scroll = y;
+    }
+}
+
+/// (Wave 67) The first i bytes of v (all of it if shorter).
+fn head(v: &[u8], i: usize) -> Vec<u8> {
+    if i <= v.len() { wire::bytes::copy(v.split_at(i).0) } else { wire::bytes::copy(v) }
+}
+
+/// (Wave 67) The bytes of v from i on (none past its end).
+fn tail(v: &[u8], i: usize) -> Vec<u8> {
+    if i <= v.len() { wire::bytes::copy(v.split_at(i).1) } else { Vec::new() }
+}
+
+/// (Wave 67) Reload (F5, Ctrl+R): the page shown fetched again (a new entry of the history, as
+/// browse's arrival always makes one).
+fn reload(s: &mut Session, store: &Store, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let u = wire::bytes::copy(s.browser.target());
+    if u.len() == 0 {
+        return false;
+    }
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: reload ");
+    push_all(&mut line, u.as_slice());
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+    go(s, store, n, u)
+}
+
+/// (Wave 67) The field typed into: its value and the caret's selection (ordered, cut at the
+/// value's end); the caret starts at the end of a field newly typed into.
+fn field_state(s: &Session, g: &mut G) -> (Vec<u8>, usize, usize) {
+    let j = match s.browser.typing() {
+        Some(j) => j,
+        None => return (Vec::new(), 0, 0),
+    };
+    let (_, v) = s.browser.field(j);
+    if g.caret > v.len() {
+        g.caret = v.len();
+    }
+    let other = match g.fsel {
+        Some(f) => if f > v.len() { v.len() } else { f },
+        None => g.caret,
+    };
+    let (lo, hi) = if other < g.caret { (other, g.caret) } else { (g.caret, other) };
+    (v, lo, hi)
+}
+
+/// (Wave 67) Makes the field typed into hold `nv` with the caret at `at`: the browser's own
+/// keys (Backspace to the first byte that differs, then the rest typed), so its contracts keep
+/// holding of what it shows.
+fn set_field(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, nv: &[u8], at: usize) -> (bool, bool)
+    always io { ⊤ }
+{
+    let j = match s.browser.typing() {
+        Some(j) => j,
+        None => return (false, false),
+    };
+    let (_, v) = s.browser.field(j);
+    let mut k: usize = 0;
+    while k < v.len() && k < nv.len() && v[k] == nv[k] {
+        k += 1;
+    }
+    let mut out = (true, false);
+    let mut i = v.len();
+    while i > k {
+        let r = input(s, store, n, Input::Key(8));
+        out = (true, out.1 || r.1);
+        i -= 1;
+    }
+    let mut m = k;
+    while m < nv.len() {
+        let c = nv[m];
+        if c >= 32 && c <= 126 {
+            let r = input(s, store, n, Input::Key(c));
+            out = (true, out.1 || r.1);
+        }
+        m += 1;
+    }
+    g.caret = at;
+    g.fsel = None;
+    say_field(s, g);
+    out
+}
+
+/// (Wave 67) Logs the field typed into: its value and the caret.
+fn say_field(s: &Session, g: &G)
+    always io { ⊤ }
+{
+    match s.browser.typing() {
+        Some(j) => {
+            let (_, v) = s.browser.field(j);
+            let mut line = Vec::new();
+            push_all(&mut line, b"gweb: field ");
+            push_escaped(&mut line, v.as_slice());
+            push_all(&mut line, b" caret ");
+            push_number(&mut line, g.caret);
+            match g.fsel {
+                Some(f) => {
+                    push_all(&mut line, b" from ");
+                    push_number(&mut line, f);
+                }
+                None => {}
+            }
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+        }
+        None => {}
+    }
+}
+
+/// (Wave 67) The arrows, Home and End in the field typed into move the caret; with Shift they
+/// extend its selection. True if it was one of them.
+fn field_key(s: &Session, g: &mut G, key: &[u8], shift: bool) -> bool
+    always io { ⊤ }
+{
+    let (v, _, _) = field_state(s, g);
+    let to = if key == b"ArrowLeft" {
+        g.caret.saturating_sub(1)
+    } else if key == b"ArrowRight" {
+        if g.caret < v.len() { g.caret + 1 } else { v.len() }
+    } else if key == b"Home" {
+        0
+    } else if key == b"End" {
+        v.len()
+    } else {
+        return false;
+    };
+    if shift {
+        if g.fsel.is_none() {
+            g.fsel = Some(g.caret);
+        }
+    } else {
+        g.fsel = None;
+    }
+    g.caret = to;
+    say_field(s, g);
+    true
+}
+
+/// (Wave 67) Ctrl with a key: A selects all (the page's text, or the field's), C copies the
+/// selection to the clipboard, X cuts the field's selection (all of it without one), V pastes
+/// into the field typed into.
+fn ctrl_key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, k: u8) -> (bool, bool)
+    always io { ⊤ }
+{
+    let k = if k >= 65 && k <= 90 { k + 32 } else { k };
+    let typing = s.browser.typing().is_some();
+    if k == b't' {
+        return (open_tab(s, store, n, g), false);
+    }
+    if k == b'w' {
+        return (close_tab(s, store, n, g), false);
+    }
+    if k == b'r' {
+        return (reload(s, store, n), false);
+    }
+    if k == b'f' && g.page.is_some() && !typing && !s.browser.editing() {
+        g.find = Some(Vec::new());
+        g.found = Vec::new();
+        g.find_at = 0;
+        return (true, false);
+    }
+    if k == b'a' {
+        if typing {
+            let (v, _, _) = field_state(s, g);
+            g.fsel = Some(0);
+            g.caret = v.len();
+            say_field(s, g);
+        } else if g.page.is_some() {
+            g.sel = Some((0, visible_len(g)));
+            say_sel(g);
+        }
+        return (true, false);
+    }
+    if k == b'c' || k == b'x' {
+        let (v, lo, hi) = field_state(s, g);
+        let (lo, hi) = if typing && k == b'x' && lo == hi { (0, v.len()) } else { (lo, hi) };
+        let t = if typing { wire::bytes::copy(head(tail(v.as_slice(), lo).as_slice(), hi.saturating_sub(lo)).as_slice()) } else { selected_text(g) };
+        if t.len() > 0 {
+            g.clip = t;
+            let mut line = Vec::new();
+            push_all(&mut line, b"gweb: copied ");
+            push_number(&mut line, g.clip.len());
+            push_all(&mut line, b" bytes: ");
+            push_escaped(&mut line, g.clip.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+        }
+        if typing && k == b'x' {
+            let mut nv = Vec::new();
+            push_all(&mut nv, head(v.as_slice(), lo).as_slice());
+            push_all(&mut nv, tail(v.as_slice(), hi).as_slice());
+            return set_field(s, store, n, g, nv.as_slice(), lo);
+        }
+        return (false, false);
+    }
+    if k == b'v' && typing {
+        let (v, lo, hi) = field_state(s, g);
+        let mut nv = Vec::new();
+        push_all(&mut nv, head(v.as_slice(), lo).as_slice());
+        let mut added: usize = 0;
+        for &c in g.clip.as_slice() {
+            if c >= 32 && c <= 126 {
+                nv.push(c);
+                added = added.saturating_add(1);
+            } else if c == 10 {
+                nv.push(32);
+                added = added.saturating_add(1);
+            }
+        }
+        push_all(&mut nv, tail(v.as_slice(), hi).as_slice());
+        return set_field(s, store, n, g, nv.as_slice(), lo.saturating_add(added));
+    }
+    (false, false)
+}
+
+/// (Wave 67) A key in the find bar: Esc closes it, Enter goes to the next match (Shift+Enter the
+/// previous), Backspace erases, a printable byte extends the query; the matches follow the query
+/// as it is typed (incremental) and the view scrolls to the current one.
+fn find_key(g: &mut G, key: &[u8], shift: bool, byte: Option<u8>) -> (bool, bool)
+    always io { ⊤ }
+{
+    let mut q = match &g.find {
+        Some(q) => wire::bytes::copy(q.as_slice()),
+        None => return (false, false),
+    };
+    if key == b"Escape" {
+        g.find = None;
+        g.found = Vec::new();
+        return (true, false);
+    }
+    if key == b"Enter" {
+        let m = g.found.len();
+        if m > 0 {
+            let a = if g.find_at < m { g.find_at } else { 0 };
+            g.find_at = if shift { if a == 0 { m - 1 } else { a - 1 } } else if a + 1 >= m { 0 } else { a + 1 };
+            reveal_match(g);
+            say_find(g);
+        }
+        return (true, false);
+    }
+    match byte {
+        Some(8) => {
+            let _ = q.pop();
+        }
+        Some(c) => {
+            if c >= 32 && c <= 126 && q.len() < 200 {
+                q.push(c);
+            } else {
+                return (false, false);
+            }
+        }
+        None => return (false, false),
+    }
+    g.found = match &g.page {
+        Some(p) => {
+            let (ws, _, _) = page_words(p);
+            let v = browse::visible(p.page.layout.text.as_slice(), ws.as_slice());
+            browse::find_all(q.as_slice(), v.as_slice())
+        }
+        None => Vec::new(),
+    };
+    g.find = Some(q);
+    // The first match at or below the top of the view.
+    g.find_at = 0;
+    reveal_match(g);
+    say_find(g);
+    (true, false)
+}
+
+/// (Wave 67) Logs the find: the query, the matches' offsets, the current one.
+fn say_find(g: &G)
+    always io { ⊤ }
+{
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: find ");
+    match &g.find {
+        Some(q) => push_all(&mut line, q.as_slice()),
+        None => {}
+    }
+    push_all(&mut line, b" matches");
+    for &o in g.found.as_slice() {
+        push_all(&mut line, b" ");
+        push_number(&mut line, o);
+    }
+    push_all(&mut line, b" at ");
+    push_number(&mut line, g.find_at);
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+}
+
+/// (Wave 67) Scrolls as little as needed to show the current match's first word (a third of the
+/// view down when it has to move).
+fn reveal_match(g: &mut G) {
+    if g.find_at >= g.found.len() {
+        return;
+    }
+    let o = g.found[g.find_at];
+    let y = match &g.page {
+        Some(p) => {
+            let (ws, fi, st) = page_words(p);
+            let fr = p.page.layout.frags.as_slice();
+            let mut y: Option<(u32, u32)> = None;
+            let mut i: usize = 0;
+            while i < ws.len() && i < fi.len() && i < st.len() {
+                if o >= st[i] && o < st[i].saturating_add(ws[i].len).saturating_add(1) && fi[i] < fr.len() {
+                    y = Some((fr[fi[i]].y, fr[fi[i]].h));
+                    break;
+                }
+                i += 1;
+            }
+            y
+        }
+        None => None,
+    };
+    match y {
+        Some((y0, h)) => {
+            let vh = view_h(g) as u32;
+            if y0 < g.scroll || y0.saturating_add(h) > g.scroll.saturating_add(vh) {
+                scroll_to(g, y0.saturating_sub(vh / 3));
+            }
+        }
+        None => {}
+    }
+}
+
+/// (Wave 67) A named key on a laid-out page (outside the address line and the controls): the
+/// arrows scroll a line (left and right sideways), Page Up/Down a page, Home/End to the top and
+/// the bottom. True if it was one.
+fn named_key(g: &mut G, key: &[u8]) -> bool {
+    if g.page.is_none() {
+        return false;
+    }
+    let most = max_scroll(g);
+    let y = if key == b"ArrowDown" {
+        g.scroll.saturating_add(LINE)
+    } else if key == b"ArrowUp" {
+        g.scroll.saturating_sub(LINE)
+    } else if key == b"PageDown" {
+        g.scroll.saturating_add(page_step(g))
+    } else if key == b"PageUp" {
+        g.scroll.saturating_sub(page_step(g))
+    } else if key == b"Home" {
+        0
+    } else if key == b"End" {
+        most
+    } else if key == b"ArrowLeft" || key == b"ArrowRight" {
+        let xm = max_xscroll(g);
+        let x = if key == b"ArrowLeft" { g.xscroll.saturating_sub(LINE) } else { g.xscroll.saturating_add(LINE) };
+        g.xscroll = if x > xm { xm } else { x };
+        return true;
+    } else {
+        return false;
+    };
+    glide_to(g, if y > most { most } else { y });
+    true
+}
+/// (Wave 67) How far one step of the wheel scrolls.
+const WHEEL_STEP: u32 = 48;
 /// The cell view's background (a page that is not HTML is shown in cells), the focus ring, the
 /// caret and the pointer.
 const CELL_BG: u32 = 0x101418;
@@ -1004,6 +1426,8 @@ const SCROLLS: usize = 32;
 /// How many pages' sources (HTML and sheets) are kept for going back to them.
 const SAVED: usize = 8;
 const HELP: &[u8] = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  f forward  g go to  q quit";
+/// (Wave 67) The shortcuts, shown in the status line by F1.
+const SHORTCUTS: &[u8] = b"F5 reload  Esc stop  Ctrl+T/W tab  Ctrl+Tab next  Ctrl+F find  Ctrl+A/C/X/V  wheel  middle-click new tab";
 const TYPING: &[u8] = b"typing: Enter submit  Esc stop  Backspace erase";
 const CONTROL: &[u8] = b"control: Enter type or press";
 /// What the graphical browser keeps beside the session: the fonts, the page laid out, how far
@@ -1033,6 +1457,65 @@ struct G {
     keymap: Keymap,
     kev: nav::events::Keys,
     left: bool,
+    /// (Wave 67) Element state for css: the node under the pointer, the node the left button went
+    /// down on (while held), whether the focus last moved by the keyboard.
+    hover: Option<usize>,
+    active: Option<usize>,
+    kbd_focus: bool,
+    /// (Wave 67) The horizontal scroll; a scroll bar's thumb being dragged (1 the vertical one,
+    /// 2 the horizontal one) and where in the thumb it was taken; a jump to the URL's fragment
+    /// wanted after the next layout; a scroll to glide to (drawn at half way first).
+    xscroll: u32,
+    drag: u8,
+    drag_off: usize,
+    to_frag: bool,
+    glide: Option<u32>,
+    /// (Wave 67) The fragment of the page shown (its address's, else the one it was asked with:
+    /// a load fetches the address without it) and the last address asked with the page it was
+    /// asked from.
+    frag: Option<Vec<u8>>,
+    asked: Vec<u8>,
+    asked_from: Vec<u8>,
+    /// (Wave 67) The text selection: offsets (anchor, end) in the page's visible text
+    /// (`browse::visible`); a drag under way from the anchor `sel_from`; the clipboard (gweb's
+    /// own buffer, shared by its tabs; not kept on the disk); the last click's time (ms) and
+    /// place, for double clicks; the caret in the field typed into (bytes from its start) and the
+    /// other end of a selection in it.
+    sel: Option<(usize, usize)>,
+    sel_from: Option<usize>,
+    clip: Vec<u8>,
+    last_click: (u64, usize, usize),
+    caret: usize,
+    fsel: Option<usize>,
+    /// (Wave 67) Find in page: the query while the find bar is open, the offsets of its matches
+    /// in the visible text (`browse::find_all`) and the current one.
+    find: Option<Vec<u8>>,
+    found: Vec<usize>,
+    find_at: usize,
+    /// (Wave 67) The tabs not shown (in order) and the place of the one shown among all the tabs
+    /// (`tabs[..cur]` come before it); the shortcuts' help shown in the status line (F1).
+    tabs: Vec<Tab>,
+    cur: usize,
+    help: bool,
+}
+
+/// (Wave 67) A tab not shown: its session (without the shared cookie jar and profile, which the
+/// tab shown holds: `switch_tab`) and its view.
+#[derive(Drop)]
+struct Tab {
+    s: Session,
+    page: Option<Gpage>,
+    scroll: u32,
+    xscroll: u32,
+    fwd: Vec<Vec<u8>>,
+    scrolls: Vec<(Vec<u8>, usize, u32)>,
+    at_url: Vec<u8>,
+    at_depth: usize,
+    saved: Vec<Gsource>,
+    forward: bool,
+    frag: Option<Vec<u8>>,
+    sel: Option<(usize, usize)>,
+    geo_at: usize,
 }
 
 /// Adds the face bound to `name` in directory `d` (an object of `store`) to `fonts` as key `k`,
@@ -1118,7 +1601,93 @@ fn page_height(g: &G) -> u32 {
 
 /// The furthest the page can be scrolled.
 fn max_scroll(g: &G) -> u32 {
-    page_height(g).saturating_sub(VIEW_H as u32)
+    page_height(g).saturating_sub(view_h(g) as u32)
+}
+
+/// (Wave 67) The width the page was laid out at: the frame's, or less the vertical scroll bar's
+/// when the page is taller than the viewport (`refresh` lays it out again at that width).
+fn view_w(g: &G) -> usize
+    ensures { result ≤ 1024 }
+{
+    match &g.page {
+        Some(p) => {
+            let w = p.vw as usize;
+            if w > 0 && w <= W { w } else { W }
+        }
+        None => W,
+    }
+}
+
+/// (Wave 67) The page's width: the right edge of its furthest box or text, at most 4096.
+fn page_w(g: &G) -> usize
+    ensures { result ≤ 4096 }
+{
+    let p = match &g.page {
+        Some(p) => p,
+        None => return 0,
+    };
+    let mut r: u32 = 0;
+    for f in p.page.layout.frags.as_slice() {
+        let e = f.x.saturating_add(f.w);
+        if e > r {
+            r = e;
+        }
+    }
+    let r = r as usize;
+    if r > 4096 { 4096 } else { r }
+}
+
+/// (Wave 67) Whether the vertical scroll bar shows: the page laid out narrower for it.
+fn has_vbar(g: &G) -> bool {
+    view_w(g) < W
+}
+
+/// (Wave 67) Whether the horizontal scroll bar shows: the page is wider than the viewport.
+fn has_hbar(g: &G) -> bool {
+    g.page.is_some() && page_w(g) > view_w(g)
+}
+
+/// (Wave 67) The viewport's height: less the tab strip's with more than one tab, and the
+/// horizontal scroll bar's when it shows.
+fn view_h(g: &G) -> usize
+    ensures { result ≤ 712 }
+{
+    let h = if g.tabs.len() > 0 { VIEW_H - TAB_H } else { VIEW_H };
+    if has_hbar(g) { h - SB_W } else { h }
+}
+
+/// (Wave 67) The viewport's top row: under the address bar, and under the tab strip with more
+/// than one tab.
+fn top(g: &G) -> usize
+    ensures { result ≤ 56 }
+{
+    if g.tabs.len() > 0 { BAR_H + TAB_H } else { BAR_H }
+}
+
+/// (Wave 67) The furthest the page can be scrolled sideways.
+fn max_xscroll(g: &G) -> u32 {
+    let d = page_w(g).saturating_sub(view_w(g));
+    if d > 4096 { 4096 } else { d as u32 }
+}
+
+/// (Wave 67) A scroll bar's thumb: its length and offset along a track `track` long, for a view
+/// `view` long of a page `whole` long scrolled `at` of at most `most`: length in proportion (at
+/// least 16), offset in proportion to the scroll.
+fn thumb(track: usize, view: usize, whole: usize, at: usize, most: usize) -> (usize, usize) {
+    if whole == 0 || track < 20 {
+        return (0, 0);
+    }
+    let len0 = if view >= whole { track } else { track.saturating_mul(view) / whole };
+    let len = if len0 < 16 { 16 } else if len0 > track { track } else { len0 };
+    let room = track - len;
+    let off = if most == 0 { 0 } else { room.saturating_mul(if at > most { most } else { at }) / most };
+    (len, off)
+}
+
+/// (Wave 67) Sets the scroll to y, cut at the bottom.
+fn scroll_to(g: &mut G, y: u32) {
+    let most = max_scroll(g);
+    g.scroll = if y > most { most } else { y };
 }
 
 /// Brings the graphical page up to date with the session: a new page shown (another address or
@@ -1151,12 +1720,37 @@ fn refresh(s: &Session, g: &mut G) -> bool
             }
         }
         g.at_depth = depth;
-        g.scroll = match recall(g, target, depth) {
+        let back = recall(g, target, depth);
+        // (Wave 67) The page's fragment; a new page with one (not one gone back to) scrolls to
+        // its element.
+        g.frag = match nav::gstate::fragment(target) {
+            Some(f) => Some(f),
+            None => {
+                let u = nav::history::url_join(g.asked_from.as_slice(), g.asked.as_slice());
+                if g.asked.len() > 0 && same(nav::history::unfrag(u.as_slice()), target) {
+                    nav::gstate::fragment(u.as_slice())
+                } else {
+                    None
+                }
+            }
+        };
+        g.asked = Vec::new();
+        g.to_frag = back.is_none() && g.frag.is_some();
+        g.sel = None;
+        g.sel_from = None;
+        g.scroll = match back {
             Some(y) => y,
             None => 0,
         };
+        g.xscroll = 0;
         changed = true;
     }
+    // (Wave 67) The element state the page is laid out with (a new page: none yet).
+    if changed {
+        g.hover = None;
+        g.active = None;
+    }
+    let gs = nav::gstate::Gstate { hover: g.hover, active: g.active, keyboard: g.kbd_focus, frag: g.frag.clone() };
     // The page's source: the session's, else (after going back) the one kept for it.
     let own = s.gpage_source();
     let mut kept: Option<usize> = None;
@@ -1172,10 +1766,10 @@ fn refresh(s: &Session, g: &mut G) -> bool
     let fresh = match &g.page {
         Some(p) => {
             if own {
-                s.gpage_fresh(p, W as u32, VIEW_H as u32)
+                s.gpage_fresh_st(p, p.vw, VIEW_H as u32, &gs)
             } else {
                 match kept {
-                    Some(i) => i < g.saved.len() && s.gpage_fresh_from(p, &g.saved[i], W as u32, VIEW_H as u32),
+                    Some(i) => i < g.saved.len() && s.gpage_fresh_from_st(p, &g.saved[i], p.vw, VIEW_H as u32, &gs),
                     None => false,
                 }
             }
@@ -1185,15 +1779,32 @@ fn refresh(s: &Session, g: &mut G) -> bool
     if !fresh {
         let t0 = Instant::now();
         g.page = if own {
-            s.gpage(&g.fonts, W as u32, VIEW_H as u32)
+            s.gpage_st(&g.fonts, W as u32, VIEW_H as u32, &gs)
         } else {
             match kept {
                 Some(i) => {
-                    if i < g.saved.len() { s.gpage_from(&g.saved[i], &g.fonts, W as u32, VIEW_H as u32) } else { None }
+                    if i < g.saved.len() { s.gpage_from_st(&g.saved[i], &g.fonts, W as u32, VIEW_H as u32, &gs) } else { None }
                 }
                 None => None,
             }
         };
+        // (Wave 67) A page taller than the viewport is laid out again narrower, for the scroll bar.
+        if page_height(g) > VIEW_H as u32 {
+            let vw = (W - SB_W) as u32;
+            let narrow = if own {
+                s.gpage_st(&g.fonts, vw, VIEW_H as u32, &gs)
+            } else {
+                match kept {
+                    Some(i) => {
+                        if i < g.saved.len() { s.gpage_from_st(&g.saved[i], &g.fonts, vw, VIEW_H as u32, &gs) } else { None }
+                    }
+                    None => None,
+                }
+            };
+            if narrow.is_some() {
+                g.page = narrow;
+            }
+        }
         if own {
             keep_source(s, g);
         }
@@ -1221,12 +1832,46 @@ fn refresh(s: &Session, g: &mut G) -> bool
         }
         changed = true;
     }
+    if g.to_frag && g.page.is_some() {
+        g.to_frag = false;
+        frag_scroll(s, g);
+        changed = true;
+    }
     let most = max_scroll(g);
     if g.scroll > most {
         g.scroll = most;
         changed = true;
     }
+    let xm = max_xscroll(g);
+    if g.xscroll > xm {
+        g.xscroll = xm;
+        changed = true;
+    }
     changed
+}
+
+/// (Wave 67) Scrolls to the element the URL's fragment names (`#id`, `a[name]`), its top at the
+/// top of the viewport (as far as the page goes).
+fn frag_scroll(s: &Session, g: &mut G) {
+    let _ = s;
+    let f = match &g.frag {
+        Some(f) => wire::bytes::copy(f.as_slice()),
+        None => return,
+    };
+    let y = match &g.page {
+        Some(p) => match nav::gstate::target_node(&p.dom, f.as_slice()) {
+            Some(nd) => match nav::gpage::node_box(p, nd, false) {
+                Some(b) => Some(b.y0),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    };
+    match y {
+        Some(y) => scroll_to(g, y),
+        None => {}
+    }
 }
 
 /// Keeps the source of the page shown (the session's) for going back to it: replacing the one
@@ -1259,7 +1904,7 @@ fn reveal_focus(s: &Session, g: &mut G) {
     match b {
         Some(bx) => {
             let (y0, y1) = (bx.y0, bx.y1);
-            let view = VIEW_H as u32;
+            let view = view_h(g) as u32;
             if y0 < g.scroll {
                 g.scroll = y0.saturating_sub(8);
             } else if y1 > g.scroll.saturating_add(view) {
@@ -1302,14 +1947,15 @@ fn paint_view(s: &Session, g: &G, view: &mut Surface) {
 
 /// The link area under viewport point (x, y) (frame coordinates), if any: its `href`.
 fn link_under(g: &G, x: usize, y: usize) -> Option<Vec<u8>> {
+    let tp = top(g);
     let p = match &g.page {
         Some(p) => p,
         None => return None,
     };
-    if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
+    if y < tp || y >= tp + view_h(g) || x >= view_w(g) {
         return None;
     }
-    nav::gpage::link_under(p, x as u32, ((y - BAR_H) as u32).saturating_add(g.scroll))
+    nav::gpage::link_under(p, (x as u32).saturating_add(g.xscroll), ((y - tp) as u32).saturating_add(g.scroll))
 }
 
 /// The status line's text, and whether a load is under way.
@@ -1327,6 +1973,29 @@ fn status_line(s: &Session, g: &G) -> (Vec<u8>, bool) {
             None => {}
         }
         return (out, false);
+    }
+    // (Wave 67) The shortcuts (F1).
+    if g.help {
+        push_all(&mut out, SHORTCUTS);
+        return (out, false);
+    }
+    // (Wave 67) The find bar.
+    match &g.find {
+        Some(q) => {
+            push_all(&mut out, b"find: ");
+            push_all(&mut out, q.as_slice());
+            push_all(&mut out, b"_  ");
+            if g.found.len() == 0 {
+                push_all(&mut out, b"no matches");
+            } else {
+                push_number(&mut out, g.find_at.saturating_add(1));
+                push_all(&mut out, b" of ");
+                push_number(&mut out, g.found.len());
+            }
+            push_all(&mut out, b"   Enter next  Shift+Enter previous  Esc close");
+            return (out, false);
+        }
+        None => {}
     }
     match &s.load {
         Some(l) => {
@@ -1353,6 +2022,15 @@ fn status_line(s: &Session, g: &G) -> (Vec<u8>, bool) {
         Some(h) => {
             push_all(&mut out, b"link: ");
             push_all(&mut out, html::link_target(s.link_base().as_slice(), h.as_slice()).as_slice());
+            return (out, false);
+        }
+        None => {}
+    }
+    // (Wave 67) The `title` under the pointer.
+    match title_under(g) {
+        Some(t) => {
+            push_all(&mut out, b"title: ");
+            push_all(&mut out, t.as_slice());
             return (out, false);
         }
         None => {}
@@ -1392,6 +2070,11 @@ fn chrome_of(s: &Session, g: &G) -> Chrome {
         push_all(&mut addr, s.browser.target());
     }
     let (status, busy) = status_line(s, g);
+    let vbar = has_vbar(g);
+    let hbar = has_hbar(g);
+    let (vlen, vthumb) = if vbar { vthumb_of(g) } else { (0, 0) };
+    let (hlen, hthumb) = if hbar { hthumb_of(g) } else { (0, 0) };
+    let (tab_a, tab_cur, tab_b) = tab_texts(s, g);
     Chrome {
         secure: s.secure,
         web: is_web(s.browser.target()),
@@ -1400,7 +2083,249 @@ fn chrome_of(s: &Session, g: &G) -> Chrome {
         addr,
         status,
         busy,
+        tabbed: g.tabs.len() > 0,
+        tab_a,
+        tab_cur,
+        tab_b,
+        vbar,
+        vthumb,
+        vlen,
+        hbar,
+        hthumb,
+        hlen,
     }
+}
+
+/// (Wave 67) A tab's label: its page's title (its address without one), at most 24 bytes, with
+/// a space on each side.
+fn tab_label(s: &Session) -> Vec<u8> {
+    let t = if s.page_title().len() > 0 { s.page_title() } else { s.browser.target() };
+    let mut out = Vec::new();
+    out.push(32);
+    let mut k: usize = 0;
+    for &c in t {
+        if k >= 24 {
+            break;
+        }
+        out.push(if c >= 32 && c <= 126 { c } else { 63 });
+        k += 1;
+    }
+    out.push(32);
+    out
+}
+
+/// (Wave 67) The tab strip's texts: the labels of the tabs before the one shown (each followed
+/// by `|`), the one shown, and those after it (each after `|`).
+fn tab_texts(s: &Session, g: &G) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut i: usize = 0;
+    for t in g.tabs.as_slice() {
+        if i < g.cur {
+            push_all(&mut a, tab_label(&t.s).as_slice());
+            push_all(&mut a, b"|");
+        } else {
+            push_all(&mut b, b"|");
+            push_all(&mut b, tab_label(&t.s).as_slice());
+        }
+        i = i.saturating_add(1);
+    }
+    (a, tab_label(s), b)
+}
+
+/// (Wave 67) The tab whose label is under column x of the tab strip.
+fn tab_at(s: &Session, g: &G, x: usize) -> Option<usize> {
+    if x < 8 {
+        return None;
+    }
+    let col = (x - 8) / 8;
+    let mut at: usize = 0;
+    let total = g.tabs.len().saturating_add(1);
+    let mut i: usize = 0;
+    while i < total {
+        let label = if i == g.cur {
+            tab_label(s)
+        } else {
+            let hi = if i < g.cur { i } else { i - 1 };
+            if hi < g.tabs.len() { tab_label(&g.tabs[hi].s) } else { Vec::new() }
+        };
+        let end = at.saturating_add(label.len());
+        if col >= at && col < end {
+            return Some(i);
+        }
+        at = end.saturating_add(1);
+        i += 1;
+    }
+    None
+}
+
+/// (Wave 67) Swaps the view of the tab shown with `t`'s.
+fn swap_view(g: &mut G, t: &mut Tab) {
+    mem::swap(&mut g.page, &mut t.page);
+    mem::swap(&mut g.scroll, &mut t.scroll);
+    mem::swap(&mut g.xscroll, &mut t.xscroll);
+    mem::swap(&mut g.fwd, &mut t.fwd);
+    mem::swap(&mut g.scrolls, &mut t.scrolls);
+    mem::swap(&mut g.at_url, &mut t.at_url);
+    mem::swap(&mut g.at_depth, &mut t.at_depth);
+    mem::swap(&mut g.saved, &mut t.saved);
+    mem::swap(&mut g.forward, &mut t.forward);
+    mem::swap(&mut g.frag, &mut t.frag);
+    mem::swap(&mut g.sel, &mut t.sel);
+    mem::swap(&mut g.geo_at, &mut t.geo_at);
+    g.hover = None;
+    g.active = None;
+    g.find = None;
+    g.found = Vec::new();
+    g.sel_from = None;
+    g.drag = 0;
+}
+
+/// (Wave 67) Swaps the tab shown with `t`: the sessions and views change places, and the cookie
+/// jar and the profile stay with the tab shown (one jar and one profile for all tabs: the shown
+/// tab's session holds them, so they never diverge and are saved as before). A load under way in
+/// the tab left is stopped first (a hidden tab does not load: the network serves the shown one).
+fn swap_tab(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, t: &mut Tab)
+    always io { ⊤ }
+{
+    if s.load.is_some() {
+        let _ = stop_load(s, store, n);
+    }
+    let dropped = s.images_stop();
+    close(n, dropped);
+    mem::swap(s, &mut t.s);
+    mem::swap(&mut s.jar, &mut t.s.jar);
+    mem::swap(&mut s.persist, &mut t.s.persist);
+    swap_view(g, t);
+    prepare(s, n);
+}
+
+/// (Wave 67) A new tab's session (the home page) and view.
+fn new_tab_of(s: &Session, g: &G) -> Tab {
+    let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
+    let mut ns = Session::new(browser, s.params);
+    ns.keep_pics = true;
+    let mut an = Vec::new();
+    for a in s.anchors.as_slice() {
+        an.push(wire::bytes::copy(a.as_slice()));
+    }
+    ns.anchors = an;
+    let _ = g;
+    Tab {
+        s: ns, page: None, scroll: 0, xscroll: 0, fwd: Vec::new(), scrolls: Vec::new(),
+        at_url: wire::bytes::copy(b"about:home"), at_depth: 0, saved: Vec::new(), forward: false, frag: None,
+        sel: None, geo_at: 0,
+    }
+}
+
+/// (Wave 67) Opens a new tab after the one shown and shows it (at most 8 tabs).
+fn open_tab(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> bool
+    always io { ⊤ }
+{
+    if g.tabs.len() >= 7 {
+        return false;
+    }
+    let mut t = new_tab_of(s, g);
+    swap_tab(s, store, n, g, &mut t);
+    // t is now the tab that was shown: it goes before the new one.
+    if g.cur <= g.tabs.len() {
+        g.tabs.insert(g.cur, t);
+    } else {
+        g.tabs.push(t);
+    }
+    g.cur = g.cur.saturating_add(1);
+    say_tabs(s, g);
+    true
+}
+
+/// (Wave 67) Shows tab `i` (in the order of the strip).
+fn switch_tab(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, i: usize) -> bool
+    always io { ⊤ }
+{
+    if i == g.cur || i > g.tabs.len() {
+        return false;
+    }
+    let hi = if i < g.cur { i } else { i - 1 };
+    if hi >= g.tabs.len() {
+        return false;
+    }
+    let mut t = g.tabs.remove(hi);
+    swap_tab(s, store, n, g, &mut t);
+    let back = if g.cur < i { g.cur } else { g.cur.saturating_sub(1) };
+    if back <= g.tabs.len() {
+        g.tabs.insert(back, t);
+    } else {
+        g.tabs.push(t);
+    }
+    g.cur = i;
+    say_tabs(s, g);
+    true
+}
+
+/// (Wave 67) Closes the tab shown and shows the one after it (or before it, for the last); the
+/// only tab is not closed.
+fn close_tab(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> bool
+    always io { ⊤ }
+{
+    if g.tabs.len() == 0 {
+        return false;
+    }
+    let next = g.cur < g.tabs.len();
+    let hi = if next { g.cur } else { g.cur.saturating_sub(1) };
+    if hi >= g.tabs.len() {
+        return false;
+    }
+    let mut t = g.tabs.remove(hi);
+    swap_tab(s, store, n, g, &mut t);
+    if !next {
+        g.cur = g.cur.saturating_sub(1);
+    }
+    let _ = t;
+    say_tabs(s, g);
+    true
+}
+
+/// (Wave 67) Logs the tabs: how many and which is shown.
+fn say_tabs(s: &Session, g: &G)
+    always io { ⊤ }
+{
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: tab ");
+    push_number(&mut line, g.cur.saturating_add(1));
+    push_all(&mut line, b" of ");
+    push_number(&mut line, g.tabs.len().saturating_add(1));
+    push_all(&mut line, b": ");
+    push_all(&mut line, s.browser.target());
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+}
+
+/// (Wave 67) Opens the link under the pointer in a new tab (a middle click, or Ctrl with a
+/// click).
+fn link_in_tab(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: usize) -> bool
+    always io { ⊤ }
+{
+    let h = match link_under(g, x, y) {
+        Some(h) => h,
+        None => return false,
+    };
+    let u = html::link_target(s.link_base().as_slice(), h.as_slice());
+    if !open_tab(s, store, n, g) {
+        return false;
+    }
+    go(s, store, n, u)
+}
+
+/// (Wave 67) The vertical scroll bar's thumb (length, offset in the track).
+fn vthumb_of(g: &G) -> (usize, usize) {
+    let vh = view_h(g);
+    thumb(vh, vh, page_height(g) as usize, g.scroll as usize, max_scroll(g) as usize)
+}
+
+/// (Wave 67) The horizontal scroll bar's thumb (length, offset in the track).
+fn hthumb_of(g: &G) -> (usize, usize) {
+    let vw = view_w(g);
+    thumb(vw, vw, page_w(g), g.xscroll as usize, max_xscroll(g) as usize)
 }
 
 /// (Wave 62) Draws a 16 × 16 icon at the right end of the address field (pixels at least half
@@ -1426,19 +2351,36 @@ fn draw_icon(frame: &mut Surface, p: &boxes::Picture) {
 fn show(fb: u32, s: &Session, g: &G, view: &mut Surface, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
     always io { ⊤ }
 {
-    paint_view(s, g, view);
     let c = chrome_of(s, g);
     if frame.height < 56 {
         return false;
     }
-    browse::compose(frame, view, &c);
+    // (Wave 67) The viewport less the scroll bars; a page wider than it painted whole and cut.
+    let (vw, vh) = (view_w(g), view_h(g));
+    let pw = page_w(g);
+    let wide = has_hbar(g) && pw > vw;
+    let mut v = match Surface::new(if wide { pw } else { vw }, vh, 0xffffff) {
+        Some(v) => v,
+        None => return false,
+    };
+    paint_view(s, g, &mut v);
+    paint_selection(g, &mut v);
+    if wide {
+        let mut cut = match Surface::new(vw, vh, 0xffffff) {
+            Some(c) => c,
+            None => return false,
+        };
+        shift_copy(&mut cut, &v, g.xscroll as usize);
+        v = cut;
+    }
+    let _ = view;
+    browse::compose(frame, &v, &c);
     // (Wave 62) The page's icon (`<link rel=icon>`), 16 × 16, at the right end of the address field.
     match s.icon() {
         Some(p) => draw_icon(frame, &p),
         None => {}
     }
-    frame.fill_rect(g.ptr_x, g.ptr_y, 6, 10, POINTER_EDGE);
-    frame.fill_rect(g.ptr_x.saturating_add(1), g.ptr_y.saturating_add(1), 4, 8, POINTER_FILL);
+    draw_pointer(frame, g.ptr_x, g.ptr_y, cursor_of(g));
     let mut y = 0;
     while y < frame.height {
         let row = to_bgrx(frame, y);
@@ -1457,6 +2399,238 @@ fn show(fb: u32, s: &Session, g: &G, view: &mut Surface, frame: &mut Surface, sh
         y += 1;
     }
     true
+}
+
+/// (Wave 67) The page's words for the selection (`browse::Word`): its word frags in layout order
+/// (the order of its text), each after a line break if it is on a lower line than the word before,
+/// else after a space if a soft wrap opportunity comes before it; with each word's frag index and
+/// the offset of its first byte in the visible text.
+fn page_words(p: &Gpage) -> (Vec<browse::Word>, Vec<usize>, Vec<usize>) {
+    let mut ws: Vec<browse::Word> = Vec::new();
+    let mut fi: Vec<usize> = Vec::new();
+    let mut st: Vec<usize> = Vec::new();
+    let mut at: usize = 0;
+    let mut prev: Option<(u32, u32)> = None;
+    let mut k: usize = 0;
+    for f in p.page.layout.frags.as_slice() {
+        if f.kind == 2 {
+            let sep: u8 = match prev {
+                None => 0,
+                Some((py, ph)) => {
+                    if f.y >= py.saturating_add(ph / 2) {
+                        2
+                    } else if f.brk {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
+            if sep != 0 {
+                at = at.saturating_add(1);
+            }
+            ws.push(browse::Word { off: f.off, len: f.len, sep });
+            fi.push(k);
+            st.push(at);
+            at = at.saturating_add(f.len);
+            prev = Some((f.y, f.h));
+        }
+        k = k.saturating_add(1);
+    }
+    (ws, fi, st)
+}
+
+/// (Wave 67) The offset in the visible text at screen point (x, y): in the word under it (by the
+/// share of the word's width), else the end of the last word before it on its line, else of the
+/// last word above it; 0 above every word.
+fn offset_at(g: &G, x: usize, y: usize) -> usize {
+    let tp = top(g);
+    let p = match &g.page {
+        Some(p) => p,
+        None => return 0,
+    };
+    if y < tp || y > 100000 || x > 100000 {
+        return 0;
+    }
+    let px = (x as u32).saturating_add(g.xscroll);
+    let py = ((y - tp) as u32).saturating_add(g.scroll);
+    let (ws, fi, st) = page_words(p);
+    let fr = p.page.layout.frags.as_slice();
+    let mut best: usize = 0;
+    let mut i: usize = 0;
+    while i < ws.len() && i < fi.len() && i < st.len() {
+        let k = fi[i];
+        if k < fr.len() {
+            let f = &fr[k];
+            let n = ws[i].len;
+            if py >= f.y && py < f.y.saturating_add(f.h) {
+                if px < f.x {
+                    return if best > st[i] { best } else { st[i] };
+                }
+                if px < f.x.saturating_add(f.w) && f.w > 0 {
+                    let c = ((px - f.x) as usize).saturating_mul(n).saturating_add(n / 2) / (f.w as usize);
+                    return st[i].saturating_add(if c > n { n } else { c });
+                }
+                best = st[i].saturating_add(n);
+            } else if f.y.saturating_add(f.h) <= py {
+                best = st[i].saturating_add(n);
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+/// (Wave 67) The word around offset o: its first and last offsets.
+fn word_at(g: &G, o: usize) -> Option<(usize, usize)> {
+    let p = match &g.page {
+        Some(p) => p,
+        None => return None,
+    };
+    let (ws, _, st) = page_words(p);
+    let mut i: usize = 0;
+    while i < ws.len() && i < st.len() {
+        if o >= st[i] && o <= st[i].saturating_add(ws[i].len) {
+            return Some((st[i], st[i].saturating_add(ws[i].len)));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// (Wave 67) The selection's range, ordered.
+fn sel_range(g: &G) -> Option<(usize, usize)> {
+    match g.sel {
+        Some((a, b)) => {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            if lo < hi { Some((lo, hi)) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// (Wave 67) What Ctrl+C copies: the selected bytes of the visible text (`browse::copy_range`).
+fn selected_text(g: &G) -> Vec<u8> {
+    let p = match &g.page {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let (lo, hi) = match sel_range(g) {
+        Some(r) => r,
+        None => return Vec::new(),
+    };
+    let (ws, _, _) = page_words(p);
+    browse::copy_range(p.page.layout.text.as_slice(), ws.as_slice(), lo, hi)
+}
+
+/// (Wave 67) The length of the visible text.
+fn visible_len(g: &G) -> usize {
+    match &g.page {
+        Some(p) => {
+            let (ws, _, _) = page_words(p);
+            browse::visible(p.page.layout.text.as_slice(), ws.as_slice()).len()
+        }
+        None => 0,
+    }
+}
+
+/// (Wave 67) A selection highlight's pixel: half the pixel plus half the highlight blue
+/// (0x3584e4).
+fn hl(c: u32) -> u32 {
+    ((c >> 1) & 0x7f7f7f) + 0x1a4272
+}
+
+/// (Wave 67) The current find match's pixel: half the pixel plus half orange (0xff9900).
+fn hl_cur(c: u32) -> u32 {
+    ((c >> 1) & 0x7f7f7f) + 0x7f4c00
+}
+
+/// (Wave 67) Highlights page rectangle (x, y, w, h) on the viewport surface (scrolled `scroll`).
+fn highlight(v: &mut Surface, x: u32, y: u32, w: u32, h: u32, scroll: u32, cur: bool) {
+    let mut yy = y;
+    while yy < y.saturating_add(h) {
+        if yy >= scroll && ((yy - scroll) as usize) < v.height {
+            let row = (yy - scroll) as usize;
+            let mut xx = x;
+            while xx < x.saturating_add(w) && (xx as usize) < v.width {
+                let c = v.pixel(xx as usize, row);
+                v.fill_rect(xx as usize, row, 1, 1, if cur { hl_cur(c) } else { hl(c) });
+                xx += 1;
+            }
+        }
+        yy += 1;
+        if yy > 1000000 {
+            break;
+        }
+    }
+}
+
+/// (Wave 67) Paints the selection: the selected part of each word frag (by its share of the
+/// word's bytes), highlighted (`hl`); the find's matches the same way.
+fn paint_selection(g: &G, v: &mut Surface) {
+    let p = match &g.page {
+        Some(p) => p,
+        None => return,
+    };
+    // (Wave 67) The find's matches, the current one in orange.
+    match &g.find {
+        Some(q) => {
+            let n = q.len();
+            let mut i: usize = 0;
+            for &o in g.found.as_slice() {
+                paint_range(p, v, o, o.saturating_add(n), g.scroll, i == g.find_at);
+                i = i.saturating_add(1);
+            }
+        }
+        None => {}
+    }
+    let (lo, hi) = match sel_range(g) {
+        Some(r) => r,
+        None => return,
+    };
+    paint_range(p, v, lo, hi, g.scroll, false);
+}
+
+/// (Wave 67) Highlights the words' parts in offsets lo .. hi.
+fn paint_range(p: &Gpage, v: &mut Surface, lo: usize, hi: usize, scroll: u32, cur: bool) {
+    let (ws, fi, st) = page_words(p);
+    let fr = p.page.layout.frags.as_slice();
+    let mut i: usize = 0;
+    while i < ws.len() && i < fi.len() && i < st.len() {
+        let n = ws[i].len;
+        let a = st[i];
+        let b = a.saturating_add(n);
+        if b > lo && a < hi && n > 0 && fi[i] < fr.len() {
+            let f = &fr[fi[i]];
+            let c0 = if lo > a { lo - a } else { 0 };
+            let c1 = if hi < b { hi - a } else { n };
+            let w = f.w as usize;
+            let x0 = w.saturating_mul(c0) / n;
+            let x1 = w.saturating_mul(c1) / n;
+            let x0 = if x0 > 100000 { 100000 } else { x0 as u32 };
+            let x1 = if x1 > 100000 { 100000 } else { x1 as u32 };
+            if x1 > x0 {
+                highlight(v, f.x.saturating_add(x0), f.y, x1 - x0, f.h, scroll, cur);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// (Wave 67) Copies `src` from column `sx` on into `dst` (which is no taller than it).
+fn shift_copy(dst: &mut Surface, src: &Surface, sx: usize) {
+    let w = dst.width;
+    let h = dst.height;
+    let mut y: usize = 0;
+    while y < h && y < src.height {
+        let mut x: usize = 0;
+        while x < w {
+            let v = src.pixel(x.saturating_add(sx), y);
+            dst.fill_rect(x, y, 1, 1, v);
+            x += 1;
+        }
+        y += 1;
+    }
 }
 
 /// The log line after a frame: key bytes and clicks so far, the page shown, the scroll position
@@ -1488,6 +2662,18 @@ fn frame_line(s: &Session, g: &G) -> Vec<u8> {
     push_all(&mut out, mark_text(s));
     push_all(&mut out, b" layouts ");
     push_number(&mut out, g.layouts);
+    // (Wave 67) The sideways scroll and the width the page is laid out at.
+    push_all(&mut out, b" xscroll ");
+    push_number(&mut out, g.xscroll as usize);
+    push_all(&mut out, b" tab ");
+    push_number(&mut out, g.cur);
+    push_all(&mut out, b"/");
+    push_number(&mut out, g.tabs.len().saturating_add(1));
+    push_all(&mut out, b" vw ");
+    push_number(&mut out, view_w(g));
+    // (Wave 67) The pointer's shape (`cursor_of`).
+    push_all(&mut out, b" cursor ");
+    push_number(&mut out, cursor_of(g) as usize);
     match &s.load {
         Some(_) => push_all(&mut out, b" loading"),
         None => {}
@@ -1518,6 +2704,12 @@ fn activate(s: &mut Session, store: &Store, n: &mut Net, k: usize) -> (bool, boo
     if s.browser.typing().is_some() {
         let _ = input(s, store, n, Input::Key(27));
     }
+    // (Wave 67) A link to a fragment of the page shown (its scripts not running): no load.
+    let t = s.browser.link(k);
+    if t.len() > 0 && s.fragment_jump(t.as_slice()) {
+        let _ = s.browser.choose_link(k);
+        return (true, false);
+    }
     let _ = s.browser.choose_link(k);
     let (r, q) = input(s, store, n, Input::Key(10));
     let _ = r;
@@ -1531,14 +2723,15 @@ fn activate(s: &mut Session, store: &Store, n: &mut Net, k: usize) -> (bool, boo
 fn page_click(s: &mut Session, store: &Store, n: &mut Net, g: &G, x: usize, y: usize) -> (bool, bool)
     always io { ⊤ }
 {
+    let tp = top(g);
     let p = match &g.page {
         Some(p) => p,
         None => return input(s, store, n, Input::Mouse(x, y, true)),
     };
-    if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
+    if y < tp || y >= tp + view_h(g) || x >= view_w(g) {
         return (false, false);
     }
-    match s.gclick(p, x as u32, (y - BAR_H) as u32, g.scroll) {
+    match s.gclick(p, (x as u32).saturating_add(g.xscroll), (y - tp) as u32, g.scroll) {
         Gclick::Link(k) => activate(s, store, n, k),
         Gclick::Script(nd) => {
             let _ = s.script_click(nd);
@@ -1584,6 +2777,19 @@ fn forward(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> bool
 fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, bool)
     always io { ⊤ }
 {
+    // (Wave 67) Typing into a field at its caret (or over its selection).
+    if s.browser.typing().is_some() && (c == 8 || (c >= 32 && c <= 126)) {
+        let (v, lo, hi) = field_state(s, g);
+        let mut nv = Vec::new();
+        let (a, b) = if lo < hi { (lo, hi) } else if c == 8 { (lo.saturating_sub(1), lo) } else { (lo, lo) };
+        push_all(&mut nv, head(v.as_slice(), a).as_slice());
+        if c != 8 {
+            nv.push(c);
+        }
+        push_all(&mut nv, tail(v.as_slice(), b).as_slice());
+        let at = if c == 8 { a } else { a.saturating_add(1) };
+        return set_field(s, store, n, g, nv.as_slice(), at);
+    }
     if s.browser.editing() || s.browser.typing().is_some() {
         return input(s, store, n, Input::Key(c));
     }
@@ -1605,11 +2811,11 @@ fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, 
         } else if c == b'k' {
             g.scroll.saturating_sub(LINE)
         } else if c == b'u' {
-            g.scroll.saturating_sub(PAGE_STEP)
+            g.scroll.saturating_sub(page_step(g))
         } else {
-            g.scroll.saturating_add(PAGE_STEP)
+            g.scroll.saturating_add(page_step(g))
         };
-        g.scroll = if y > most { most } else { y };
+        glide_to(g, if y > most { most } else { y });
         return (true, false);
     }
     if c == b'f' {
@@ -1621,6 +2827,7 @@ fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, 
     }
     let out = input(s, store, n, Input::Key(c));
     if c == b'n' || c == b'p' {
+        g.kbd_focus = true;
         let _ = refresh(s, g);
         reveal_focus(s, g);
     }
@@ -1635,16 +2842,59 @@ fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, 
 fn scan(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, code: u8) -> (bool, bool)
     always io { ⊤ }
 {
+    let mut named: Vec<u8> = Vec::new();
+    let mut mods: usize = 0;
     let blocked = match g.kev.feed(code) {
         Some(ev) => {
             let b = s.script_key(&ev);
             script_log(s);
+            if ev.down {
+                named = wire::bytes::copy(ev.key.as_slice());
+                mods = ev.mods;
+            }
             b && ev.down
         }
         None => false,
     };
     let byte = g.keymap.feed(code);
     if blocked {
+        return (true, false);
+    }
+    // (Wave 67) The find bar takes the keys while it is open.
+    if g.find.is_some() && named.len() > 0 {
+        return find_key(g, named.as_slice(), mods & 2 != 0, byte);
+    }
+    // (Wave 67) Ctrl+Tab: the next tab (Ctrl+Shift+Tab the previous); F5 reloads; F1 shows
+    // the shortcuts in the status line until the next key.
+    let was_help = g.help;
+    if named.len() > 0 {
+        g.help = false;
+    }
+    if mods & 1 != 0 && named.as_slice() == b"Tab" {
+        let m = g.tabs.len().saturating_add(1);
+        let i = if mods & 2 != 0 { if g.cur == 0 { m - 1 } else { g.cur - 1 } } else if g.cur.saturating_add(1) >= m { 0 } else { g.cur.saturating_add(1) };
+        return (switch_tab(s, store, n, g, i), false);
+    }
+    if named.as_slice() == b"F5" {
+        return (reload(s, store, n), false);
+    }
+    if named.as_slice() == b"F1" {
+        g.help = true;
+        return (true, false);
+    }
+    if was_help && !g.help && named.len() > 0 && byte.is_none() {
+        return (true, false);
+    }
+    // (Wave 67) Ctrl shortcuts (the key's byte is not typed).
+    if mods & 1 != 0 && named.len() == 1 {
+        return ctrl_key(s, store, n, g, named[0]);
+    }
+    // (Wave 67) In the field typed into: the caret and its selection.
+    if named.len() > 1 && s.browser.typing().is_some() && field_key(s, g, named.as_slice(), mods & 2 != 0) {
+        return (true, false);
+    }
+    // (Wave 67) The scrolling keys.
+    if named.len() > 1 && !s.browser.editing() && s.browser.typing().is_none() && named_key(g, named.as_slice()) {
         return (true, false);
     }
     let mut redraw = false;
@@ -1673,16 +2923,147 @@ fn scan(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, code: u8) -> (bo
     (redraw, quit)
 }
 
+/// (Wave 67) The node of the laid-out page under screen point (x, y), if any.
+fn hover_node(g: &G, x: usize, y: usize) -> Option<usize> {
+    let tp = top(g);
+    if y < tp || y >= tp + view_h(g) || x >= view_w(g) {
+        return None;
+    }
+    match &g.page {
+        Some(p) => nav::gpage::node_under(p, (x as u32).saturating_add(g.xscroll), (y - tp) as u32, g.scroll),
+        None => None,
+    }
+}
+
+/// (Wave 67) The pointer's shape at its place: 1 (a hand) over a link or where the page's
+/// `cursor: pointer` is, 2 (a text beam) over text, a text field or `cursor: text`, else 0 (the
+/// arrow); `cursor` read from the `style` attributes of the node's elements (sheets' rules for
+/// `cursor` are not read: render keeps no `cursor`).
+fn cursor_of(g: &G) -> u8 {
+    let p = match &g.page {
+        Some(p) => p,
+        None => return 0,
+    };
+    let (x, y) = (g.ptr_x, g.ptr_y);
+    if link_under(g, x, y).is_some() {
+        return 1;
+    }
+    let nd = match hover_node(g, x, y) {
+        Some(nd) => nd,
+        None => return 0,
+    };
+    let d = &p.dom;
+    let mut c = Some(nd);
+    let mut i: usize = 0;
+    while i < 256 {
+        match c {
+            Some(e) => {
+                match d.get_attribute(e, b"style") {
+                    Some(st) => {
+                        let st = st.as_slice();
+                        if nav::gstate::holds(st, b"cursor:pointer") || nav::gstate::holds(st, b"cursor: pointer") {
+                            return 1;
+                        }
+                        if nav::gstate::holds(st, b"cursor:text") || nav::gstate::holds(st, b"cursor: text") {
+                            return 2;
+                        }
+                        if nav::gstate::holds(st, b"cursor:default") || nav::gstate::holds(st, b"cursor: default") {
+                            return 0;
+                        }
+                    }
+                    None => {}
+                }
+                c = d.parent(e);
+            }
+            None => break,
+        }
+        i += 1;
+    }
+    match nav::gpage::control_of(d, nd) {
+        Some(ctl) => {
+            let t = d.tag(ctl);
+            if t == b"textarea" {
+                return 2;
+            }
+            if t == b"input" {
+                let ty = match d.get_attribute(ctl, b"type") {
+                    Some(v) => v,
+                    None => Vec::new(),
+                };
+                let ty = ty.as_slice();
+                if ty == b"checkbox" || ty == b"radio" || ty == b"submit" || ty == b"reset" || ty == b"button" || ty == b"image" {
+                    return 0;
+                }
+                return 2;
+            }
+            return 0;
+        }
+        None => {}
+    }
+    if !d.is_el(nd) { 2 } else { 0 }
+}
+
+/// (Wave 67) The `title` of the element under the pointer or the nearest element above it.
+fn title_under(g: &G) -> Option<Vec<u8>> {
+    let p = match &g.page {
+        Some(p) => p,
+        None => return None,
+    };
+    let nd = match hover_node(g, g.ptr_x, g.ptr_y) {
+        Some(nd) => nd,
+        None => return None,
+    };
+    let mut c = Some(nd);
+    let mut i: usize = 0;
+    while i < 256 {
+        match c {
+            Some(e) => {
+                match p.dom.get_attribute(e, b"title") {
+                    Some(t) => {
+                        if t.len() > 0 {
+                            return Some(t);
+                        }
+                    }
+                    None => {}
+                }
+                c = p.dom.parent(e);
+            }
+            None => break,
+        }
+        i += 1;
+    }
+    None
+}
+
+/// (Wave 67) Draws the pointer of shape `k` (`cursor_of`) at (x, y): the arrow a 6 × 10 box
+/// (edge 0x000000, inside 0xffffff), the hand a 9 × 12 box with a 1 × 5 stroke, the text beam a
+/// 2 × 14 stem with 6 × 2 serifs.
+fn draw_pointer(frame: &mut Surface, x: usize, y: usize, k: u8) {
+    if k == 1 {
+        frame.fill_rect(x, y, 9, 12, POINTER_EDGE);
+        frame.fill_rect(x.saturating_add(1), y.saturating_add(1), 7, 10, POINTER_FILL);
+        frame.fill_rect(x.saturating_add(4), y.saturating_add(1), 1, 5, POINTER_EDGE);
+    } else if k == 2 {
+        frame.fill_rect(x.saturating_sub(2), y, 6, 2, POINTER_EDGE);
+        frame.fill_rect(x, y, 2, 14, POINTER_EDGE);
+        frame.fill_rect(x.saturating_sub(2), y.saturating_add(12), 6, 2, POINTER_EDGE);
+    } else {
+        frame.fill_rect(x, y, 6, 10, POINTER_EDGE);
+        frame.fill_rect(x.saturating_add(1), y.saturating_add(1), 4, 8, POINTER_FILL);
+    }
+}
+
 /// (Wave 57) The node of the page under screen point (x, y) and the point in the viewport
 /// (client coordinates), on a laid-out page whose scripts run.
 fn page_node(s: &Session, g: &G, x: usize, y: usize) -> Option<(Option<usize>, usize, usize)> {
-    if !s.script_live() || y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
+    let tp = top(g);
+    if !s.script_live() || y < tp || y >= tp + view_h(g) || x >= view_w(g) {
         return None;
     }
     match &g.page {
         Some(p) => {
-            let cy = y - BAR_H;
-            let nd = nav::gpage::node_under(p, x as u32, cy as u32, g.scroll);
+            let cy = y - tp;
+            let nd = nav::gpage::node_under(p, (x as u32).saturating_add(g.xscroll), cy as u32, g.scroll);
             Some((nd, x, cy))
         }
         None => None,
@@ -1700,12 +3081,77 @@ fn page_node(s: &Session, g: &G, x: usize, y: usize) -> Option<(Option<usize>, u
 fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: usize, click: bool, left: bool) -> (bool, bool)
     always io { ⊤ }
 {
+    let tp = top(g);
     let moved = x != g.ptr_x || y != g.ptr_y;
     g.ptr_x = if x < W { x } else { W - 1 };
     g.ptr_y = if y < H { y } else { H - 1 };
     let released = g.left && !left;
+    let pressed = !g.left && left;
     g.left = left;
     let (x, y) = (g.ptr_x, g.ptr_y);
+    // (Wave 67) The element state: the node under the pointer, the node pressed while held.
+    g.hover = hover_node(g, x, y);
+    if pressed {
+        g.active = g.hover;
+        g.kbd_focus = false;
+    }
+    if released {
+        g.active = None;
+    }
+    // (Wave 67) The scroll bars: a press on a thumb drags it, on the track pages towards the press.
+    if released {
+        g.drag = 0;
+    }
+    if g.drag != 0 && left {
+        drag_thumb(g, x, y);
+        return (true, false);
+    }
+    if pressed && g.page.is_some() && bar_press(g, x, y) {
+        return (true, false);
+    }
+    // (Wave 67) The selection: a press on the page's text (not on a link or a control) starts
+    // one, a drag extends it, a double click selects the word.
+    if g.page.is_some() && y >= tp && y < tp + view_h(g) && x < view_w(g) {
+        if pressed {
+            let now = ms_now();
+            let dbl = now.saturating_sub(g.last_click.0) < 500
+                && x.abs_diff(g.last_click.1) < 4 && y.abs_diff(g.last_click.2) < 4;
+            g.last_click = (now, x, y);
+            if cursor_of(g) != 1 {
+                let o = offset_at(g, x, y);
+                if dbl {
+                    g.sel = match word_at(g, o) {
+                        Some((a, b)) => Some((a, b)),
+                        None => None,
+                    };
+                    g.sel_from = None;
+                    say_sel(g);
+                } else {
+                    let had = g.sel.is_some();
+                    g.sel = None;
+                    g.sel_from = Some(o);
+                    if had {
+                        say_sel(g);
+                    }
+                }
+            }
+        } else if left && moved {
+            match g.sel_from {
+                Some(a) => {
+                    let o = offset_at(g, x, y);
+                    g.sel = Some((a, o));
+                    return (true, false);
+                }
+                None => {}
+            }
+        }
+    }
+    if released {
+        if g.sel_from.is_some() && g.sel.is_some() {
+            say_sel(g);
+        }
+        g.sel_from = None;
+    }
     let over = page_node(s, g, x, y);
     match &over {
         Some((nd, cx, cy)) => {
@@ -1730,6 +3176,17 @@ fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: 
         return (true, false);
     }
     g.clicks = g.clicks.wrapping_add(1);
+    // (Wave 67) Ctrl with a click on a link: the link in a new tab; a click on the tab strip:
+    // that tab.
+    if g.kev.ctrl_held() && link_under(g, x, y).is_some() {
+        return (link_in_tab(s, store, n, g, x, y), false);
+    }
+    if g.tabs.len() > 0 && y >= BAR_H && y < BAR_H + TAB_H {
+        return match tab_at(s, g, x) {
+            Some(i) => (switch_tab(s, store, n, g, i), false),
+            None => (false, false),
+        };
+    }
     if y < BAR_H {
         if y >= 4 && y < 28 {
             if x >= 4 && x < 28 {
@@ -1747,7 +3204,7 @@ fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: 
         }
         return (true, false);
     }
-    if y >= BAR_H + VIEW_H {
+    if y < tp || y >= tp + view_h(g) || x >= view_w(g) {
         return (true, false);
     }
     match over {
@@ -1761,6 +3218,147 @@ fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: 
             (true, out.1)
         }
     }
+}
+
+/// (Wave 67) Milliseconds since the Unix epoch (0 if the clock is before it).
+fn ms_now() -> u64
+    always io { ⊤ }
+{
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => {
+            let m = d.as_millis();
+            if m > 1u128 << 60 { 0 } else { m as u64 }
+        }
+        Err(_) => 0,
+    }
+}
+
+/// (Wave 67) Logs the selection: its range and its bytes (what Ctrl+C would copy).
+fn say_sel(g: &G)
+    always io { ⊤ }
+{
+    let mut line = Vec::new();
+    match sel_range(g) {
+        Some((a, b)) => {
+            push_all(&mut line, b"gweb: selected ");
+            push_number(&mut line, a);
+            push_all(&mut line, b"..");
+            push_number(&mut line, b);
+            push_all(&mut line, b": ");
+            push_escaped(&mut line, selected_text(g).as_slice());
+        }
+        None => push_all(&mut line, b"gweb: selected nothing"),
+    }
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+}
+
+/// (Wave 67) Bytes for a log line: a line break as `\n`, a backslash as `\\`.
+fn push_escaped(out: &mut Vec<u8>, t: &[u8]) {
+    for &c in t {
+        if c == 10 {
+            push_all(out, b"\\n");
+        } else if c == 92 {
+            push_all(out, b"\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// (Wave 67) A press of the left button on a scroll bar (true if it was on one): on the thumb
+/// it starts dragging it; above or below it (left or right of it) the page moves by a page.
+fn bar_press(g: &mut G, x: usize, y: usize) -> bool {
+    let tp = top(g);
+    let (vw, vh) = (view_w(g), view_h(g));
+    if has_vbar(g) && x >= vw && y >= tp && y < tp + vh {
+        let (len, off) = vthumb_of(g);
+        let at = y - tp;
+        if at >= off && at < off.saturating_add(len) {
+            g.drag = 1;
+            g.drag_off = at - off;
+        } else if at < off {
+            let y1 = g.scroll.saturating_sub(page_step(g));
+            glide_to(g, y1);
+        } else {
+            let most = max_scroll(g);
+            let y1 = g.scroll.saturating_add(page_step(g));
+            glide_to(g, if y1 > most { most } else { y1 });
+        }
+        return true;
+    }
+    if has_hbar(g) && y >= tp + vh && y < BAR_H + VIEW_H && x < vw {
+        let (len, off) = hthumb_of(g);
+        if x >= off && x < off.saturating_add(len) {
+            g.drag = 2;
+            g.drag_off = x - off;
+        } else {
+            let xm = max_xscroll(g);
+            let step = (vw as u32).saturating_sub(LINE);
+            let x1 = if x < off { g.xscroll.saturating_sub(step) } else { g.xscroll.saturating_add(step) };
+            g.xscroll = if x1 > xm { xm } else { x1 };
+        }
+        return true;
+    }
+    false
+}
+
+/// (Wave 67) The thumb dragged to the pointer: the scroll in proportion to its place in the track.
+fn drag_thumb(g: &mut G, x: usize, y: usize) {
+    let tp = top(g);
+    if g.drag == 1 {
+        let vh = view_h(g);
+        let (len, _) = vthumb_of(g);
+        let room = vh.saturating_sub(len);
+        let at = y.saturating_sub(tp).saturating_sub(g.drag_off);
+        let at = if at > room { room } else { at };
+        let most = max_scroll(g) as usize;
+        let sy = if room == 0 { 0 } else { most.saturating_mul(at) / room };
+        scroll_to(g, if sy > 1000000 { 1000000 } else { sy as u32 });
+    } else if g.drag == 2 {
+        let vw = view_w(g);
+        let (len, _) = hthumb_of(g);
+        let room = vw.saturating_sub(len);
+        let at = x.saturating_sub(g.drag_off);
+        let at = if at > room { room } else { at };
+        let xm = max_xscroll(g) as usize;
+        let sx = if room == 0 { 0 } else { xm.saturating_mul(at) / room };
+        g.xscroll = if sx > 4096 { 4096 } else { sx as u32 };
+    }
+}
+
+/// (Wave 67) The wheel turned `steps` steps down (or up): over a page whose scripts run, `wheel`
+/// at the node under the pointer first (`Session::script_wheel`); unless a listener canceled it,
+/// the page scrolls `WHEEL_STEP` pixels a step (a page in cells: three lines a step).
+fn wheel(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, down: bool, steps: usize) -> (bool, bool)
+    always io { ⊤ }
+{
+    let px = steps.saturating_mul(WHEEL_STEP as usize);
+    match page_node(s, g, g.ptr_x, g.ptr_y) {
+        Some((nd, cx, cy)) => {
+            let prevented = s.script_wheel(nd, cx, cy, !down, px);
+            script_log(s);
+            if prevented {
+                return (true, false);
+            }
+        }
+        None => {}
+    }
+    if g.page.is_some() {
+        let most = max_scroll(g);
+        let d: u32 = if px > 1000000 { 1000000 } else { px as u32 };
+        let y = if down { g.scroll.saturating_add(d) } else { g.scroll.saturating_sub(d) };
+        g.scroll = if y > most { most } else { y };
+        return (true, false);
+    }
+    let mut out = (false, false);
+    let mut i: usize = 0;
+    while i < steps.saturating_mul(3) && i < 300 {
+        let r = input(s, store, n, Input::Key(if down { b'j' } else { b'k' }));
+        out = (out.0 || r.0, out.1 || r.1);
+        i += 1;
+    }
+    out
 }
 
 /// Tab: the address line's completion, or (outside it and the controls) the focus moving as n does.
@@ -1840,6 +3438,13 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, m: Message) ->
             }
             (redraw, quit)
         }
+        Message::Wheel(down, steps) => wheel(s, store, n, g, down, steps),
+        Message::Middle(x, y) => {
+            g.ptr_x = if x < W { x } else { W - 1 };
+            g.ptr_y = if y < H { y } else { H - 1 };
+            let (px, py) = (g.ptr_x, g.ptr_y);
+            (link_in_tab(s, store, n, g, px, py), false)
+        }
         Message::Complete => complete(s, store, n, g),
         Message::Stop => stop_load(s, store, n),
         Message::Frame(f) => {
@@ -1912,7 +3517,7 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, g: &mut G, receiv
         Some(f) => f,
         None => return 1,
     };
-    let mut view = match Surface::new(W, VIEW_H, 0xffffff) {
+    let mut view = match Surface::new(1, 1, 0xffffff) {
         Some(f) => f,
         None => return 1,
     };
@@ -1951,11 +3556,21 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, g: &mut G, receiv
                 if g.geo_at != g.layouts {
                     g.geo_at = g.layouts;
                     match &g.page {
-                        Some(p) => s.script_geometry(&p.page, W, p.page.layout.height as usize),
+                        Some(p) => s.script_geometry(&p.page, view_w(g), p.page.layout.height as usize),
                         None => {}
                     }
                 }
-                s.script_view(0, g.scroll as usize, W, VIEW_H);
+                s.script_view(g.xscroll as usize, g.scroll as usize, view_w(g), view_h(g));
+            }
+            // (Wave 67) The address asked for, kept for its fragment.
+            match s.browser.pending() {
+                Some(a) => {
+                    if !same(a, g.asked.as_slice()) {
+                        g.asked = wire::bytes::copy(a);
+                        g.asked_from = wire::bytes::copy(s.browser.target());
+                    }
+                }
+                None => {}
             }
             if !quit {
                 let (r, q) = net_turn(s, store, n);
@@ -1968,6 +3583,7 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, g: &mut G, receiv
                     Some(y) => {
                         let most = max_scroll(g);
                         let y = if y > most as usize { most } else { y as u32 };
+                        g.glide = None;
                         if y != g.scroll {
                             g.scroll = y;
                             redraw = true;
@@ -1990,6 +3606,18 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, g: &mut G, receiv
             if !show(fb, s, g, &mut view, &mut frame, &mut shown) {
                 say(b"gweb: a write to /fb failed\n");
                 return 1;
+            }
+            // (Wave 67) A glide: the half-way frame was drawn, now the end.
+            match g.glide {
+                Some(y) => {
+                    g.glide = None;
+                    scroll_to(g, y);
+                    if !show(fb, s, g, &mut view, &mut frame, &mut shown) {
+                        say(b"gweb: a write to /fb failed\n");
+                        return 1;
+                    }
+                }
+                None => {}
             }
             say(frame_line(s, g).as_slice());
         }
@@ -2197,6 +3825,10 @@ fn run() -> u8
         fonts: load_fonts(&store), page: None, scroll: 0, ptr_x: 512, ptr_y: 384, fwd: Vec::new(), scrolls: Vec::new(),
         at_url: wire::bytes::copy(b"about:home"), at_depth: 0, saved: Vec::new(), forward: false, keys: 0, clicks: 0, layouts: 0, geo_at: 0,
         keymap: Keymap::new(), kev: nav::events::Keys::new(), left: false,
+        hover: None, active: None, kbd_focus: false, xscroll: 0, drag: 0, drag_off: 0, to_frag: false, glide: None,
+        frag: None, asked: Vec::new(), asked_from: Vec::new(),
+        sel: None, sel_from: None, clip: Vec::new(), last_click: (0, 0, 0), caret: 0, fsel: None,
+        find: None, found: Vec::new(), find_at: 0, tabs: Vec::new(), cur: 0, help: false,
     };
     let status = serve(fb, &mut session, &store, &mut n, &mut g, &receiver);
     let _rest = receiver.close();

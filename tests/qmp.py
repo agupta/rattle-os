@@ -11,6 +11,12 @@
                                 most 100 on each axis
   qmp.py click SOCKET           QMP input-send-event: press and release the left button
   qmp.py dclick SOCKET          QMP input-send-event: a double click (two clicks 50 ms apart)
+  qmp.py hmp SOCKET CMD...      QMP human-monitor-command, each CMD a monitor line (such as
+                                "mouse_move 0 0 1": the wheel turned one step)
+  qmp.py wheel SOCKET DZ        QMP input-send-event: the wheel turned DZ steps (positive:
+                                down, towards the end of a page), one press and release each
+  qmp.py dblclick SOCKET        (wave 67) two clicks of the left button, 0.1 s apart
+  qmp.py middle SOCKET          (wave 67) a click of the middle button
   qmp.py press SOCKET           QMP input-send-event: press the left button (and hold it)
   qmp.py release SOCKET         QMP input-send-event: release the left button
 
@@ -87,6 +93,23 @@ elif what == "dclick":
         {"type": "btn", "data": {"down": down, "button": "left"}}]}}
     qmp(sys.argv[2], [ev(True), ev(False), ev(True), ev(False)], pause=0.05)
     time.sleep(0.3)
+elif what == "hmp":
+    qmp(sys.argv[2], [{"execute": "human-monitor-command", "arguments": {"command-line": c}} for c in sys.argv[3:]])
+    time.sleep(0.3)
+elif what == "wheel":
+    dz = int(sys.argv[3])
+    b = "wheel-down" if dz > 0 else "wheel-up"
+    ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"down": down, "button": b}}]}}
+    qmp(sys.argv[2], [e for _ in range(abs(dz)) for e in (ev(True), ev(False))], pause=0.1)
+    time.sleep(0.2)
+elif what in ("dblclick", "middle"):
+    # (Wave 67) two clicks of the left button 0.1 s apart; or one click of the middle button
+    b = "middle" if what == "middle" else "left"
+    ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"down": down, "button": b}}]}}
+    qmp(sys.argv[2], [ev(True), ev(False)] * (2 if what == "dblclick" else 1), pause=0.1)
+    time.sleep(0.2)
 elif what in ("press", "release"):
     qmp(sys.argv[2], [{"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"down": what == "press", "button": "left"}}]}}])

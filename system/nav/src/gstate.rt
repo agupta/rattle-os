@@ -1,0 +1,253 @@
+//! Wave 67 (interact): element state for the graphical browser's css. Before each layout the
+//! browser's state of the page (the element under the pointer, the one the left button is held
+//! on, the focused link or control, the URL's fragment, the links the profile's history has seen)
+//! is written into the layout copy of the tree as css's reserved state attributes
+//! (`css::state_attr(k)`, name `[0, k]`, which no HTML tokenizer makes), so `:hover`, `:active`,
+//! `:focus`, `:focus-visible`, `:focus-within`, `:target`, `:visited` and `:link` match. The
+//! scripts' own tree never gets them (the layout tree is a snapshot or a parse of its own).
+//!
+//! **Visited** (`Session::is_visited`): a link shows as visited only if its address (without its
+//! fragment) is in the profile's history (this session's visits included) **and** has the page's
+//! own origin (scheme, host and port, `persist::origin_of`): a page cannot learn by style or
+//! geometry which other sites were visited (history sniffing).
+//!
+//! **When the state changes** (`Session::gpage_fresh_state`): only the state codes some sheet of
+//! the page mentions (`mentions`: the sheets' and imported sheets' texts, the UA's included, read
+//! for `:hover`, `:active`, `:focus`, `:target`, `:visited`, `:link`/`:any-link`, ASCII case
+//! ignored) are written; a state change makes a new layout only if the written set changes. This
+//! is a sound over-approximation: a selector can match differently only through a state code it
+//! names, and a code no sheet names is never written, so the same written set gives the same
+//! tree, hence the same styles (only tested; the set is compared, not the styles).
+
+use crate::Session;
+use dom::Dom;
+use wire::bytes::{copy, starts};
+
+/// The state codes (css's `ST_*`) as bits of `mentions`.
+pub const M_HOVER: u8 = 1;
+pub const M_ACTIVE: u8 = 2;
+pub const M_FOCUS: u8 = 4;
+pub const M_TARGET: u8 = 8;
+pub const M_VISITED: u8 = 16;
+
+/// What the graphical browser knows of the pointer and the focus: the node under the pointer,
+/// the node the left button went down on while it is held, and whether the focus came from the
+/// keyboard (`:focus-visible`); and the fragment the page was asked with when its address has
+/// none (a load drops the fragment from the address it fetches: the browser keeps it).
+#[derive(Drop, Clone)]
+pub struct Gstate {
+    pub hover: Option<usize>,
+    pub active: Option<usize>,
+    pub keyboard: bool,
+    pub frag: Option<Vec<u8>>,
+}
+
+pub fn no_state() -> Gstate {
+    Gstate { hover: None, active: None, keyboard: false, frag: None }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Whether `hay` holds `needle` (ASCII case ignored in `hay`; `needle` is lower case).
+pub fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    let mut low: Vec<u8> = Vec::new();
+    for &b in hay {
+        low.push(lower(b));
+    }
+    let n = low.len();
+    for i in 0..n {
+        if starts(low.split_at(i).1, needle) {
+            return true;
+        }
+    }
+    needle.len() == 0
+}
+
+/// The state codes the sheet texts `ts` mention (bits `M_*`). The UA sheet's `a:link` makes
+/// `M_VISITED` always set.
+pub fn mentions(ts: &[Vec<u8>]) -> u8 {
+    let mut m: u8 = M_VISITED;
+    for t in ts {
+        let t = t.as_slice();
+        if holds(t, b":hover") {
+            m = m | M_HOVER;
+        }
+        if holds(t, b":active") {
+            m = m | M_ACTIVE;
+        }
+        if holds(t, b":focus") {
+            m = m | M_FOCUS;
+        }
+        if holds(t, b":target") {
+            m = m | M_TARGET;
+        }
+    }
+    m
+}
+
+/// `n` if it is an element, else its parent element.
+fn element_at(d: &Dom, n: usize) -> Option<usize> {
+    if d.is_el(n) {
+        return Some(n);
+    }
+    d.parent_el(n)
+}
+
+/// Adds state `k` for element `n` and (if `up`) each element above it.
+fn push_up(d: &Dom, out: &mut Vec<(usize, u8)>, n: usize, k: u8, up: bool) {
+    let mut c = element_at(d, n);
+    for _ in 0..4096 {
+        match c {
+            Some(x) => {
+                out.push((x, k));
+                if !up {
+                    return;
+                }
+                c = d.parent_el(x);
+            }
+            None => return,
+        }
+    }
+}
+
+/// The fragment of `url` (the bytes after its first `#`), if any and not empty.
+pub fn fragment(url: &[u8]) -> Option<Vec<u8>> {
+    let f = crate::history::frag(url);
+    if f.len() <= 1 {
+        return None;
+    }
+    Some(copy(f.split_at(1).1))
+}
+
+/// `url` without its fragment.
+pub fn unfragment(url: &[u8]) -> Vec<u8> {
+    copy(crate::history::unfrag(url))
+}
+
+/// The element a fragment names: the element with that `id`, else the first `a` with that `name`.
+pub fn target_node(d: &Dom, frag: &[u8]) -> Option<usize> {
+    match d.get_element_by_id(frag) {
+        Some(n) => return Some(n),
+        None => {}
+    }
+    for n in d.below(0) {
+        if d.tag(n) == b"a" {
+            match d.get_attribute(n, b"name") {
+                Some(v) => {
+                    if v.as_slice() == frag {
+                        return Some(n);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+/// Writes the state list into the tree (each `(n, k)` as `state_attr(k)` on element n).
+pub fn apply(d: &mut Dom, st: &[(usize, u8)]) {
+    for e in st {
+        let a = css::state_attr(e.1);
+        let _ = d.set_attribute(e.0, a.name.as_slice(), b"");
+    }
+}
+
+impl Session {
+    /// Whether a link to `link` shows as visited on the page at `page`: `link` without its
+    /// fragment is an address of the profile's history and has the page's origin (module doc).
+    pub fn is_visited(&self, page: &[u8], link: &[u8]) -> bool {
+        let a = match crate::persist::origin_of(page) {
+            Some(a) => a,
+            None => return false,
+        };
+        let b = match crate::persist::origin_of(link) {
+            Some(b) => b,
+            None => return false,
+        };
+        if a.as_slice() != b.as_slice() {
+            return false;
+        }
+        let u = unfragment(link);
+        for v in self.persist.profile().history.as_slice() {
+            if unfragment(v.url.as_slice()).as_slice() == u.as_slice() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The state list of tree `d` (the page shown's, from `html`), in a fixed order, keeping only the codes
+    /// in `m`: hover and active on the element at or above the node and every element above it;
+    /// focus on the browser's focused link or control (focus-visible too when the keyboard moved
+    /// it), focus-within on it and every element above; target on the fragment's element;
+    /// visited on each `a`/`area` whose `href` (resolved as the browser resolves links) is visited.
+    pub fn state_list(&self, d: &Dom, html: &[u8], gs: &Gstate, m: u8) -> Vec<(usize, u8)> {
+        let mut raw: Vec<(usize, u8)> = Vec::new();
+        if m & M_HOVER != 0 {
+            match gs.hover {
+                Some(n) => push_up(d, &mut raw, n, css::ST_HOVER, true),
+                None => {}
+            }
+        }
+        if m & M_ACTIVE != 0 {
+            match gs.active {
+                Some(n) => push_up(d, &mut raw, n, css::ST_ACTIVE, true),
+                None => {}
+            }
+        }
+        if m & M_FOCUS != 0 {
+            let f = match self.browser.selected() {
+                Some(k) => self.link_node_in(d, k),
+                None => None,
+            };
+            match f {
+                Some((n, _)) => {
+                    push_up(d, &mut raw, n, css::ST_FOCUS, false);
+                    if gs.keyboard {
+                        push_up(d, &mut raw, n, css::ST_FOCUS_VISIBLE, false);
+                    }
+                    push_up(d, &mut raw, n, css::ST_FOCUS_WITHIN, true);
+                }
+                None => {}
+            }
+        }
+        if m & M_TARGET != 0 {
+            let tf = match fragment(self.browser.target()) {
+                Some(f) => Some(f),
+                None => match &gs.frag {
+                    Some(f) => Some(copy(f.as_slice())),
+                    None => None,
+                },
+            };
+            match tf {
+                Some(f) => match target_node(d, f.as_slice()) {
+                    Some(n) => push_up(d, &mut raw, n, css::ST_TARGET, false),
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        if m & M_VISITED != 0 {
+            let page = copy(self.browser.target());
+            let base = crate::render::doc_base(page.as_slice(), html);
+            for n in d.below(0) {
+                let t = d.tag(n);
+                if t == b"a" || t == b"area" {
+                    match d.get_attribute(n, b"href") {
+                        Some(h) => {
+                            let u = html::link_target(base.as_slice(), h.as_slice());
+                            if self.is_visited(page.as_slice(), u.as_slice()) {
+                                raw.push((n, css::ST_VISITED));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        raw
+    }
+}

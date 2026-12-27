@@ -392,6 +392,16 @@ desktop3-l, -m, pixel-checked against html's model at the window's columns; the 
 of the drag each log "converted again", which the model predicts). Not established: nothing
 states that the worker passes the window's real columns (it calls `window_columns(w)` as before).
 
+## The wheel (wave 67, interact)
+
+The desktop's mouse thread reads the nucleus's wheel byte (`MouseDecoder::wheel`) and sends the
+focused browser window `ToWeb::Wheel(n, down, steps)`: a graphical window first fires the page's
+`wheel` event (`Session::script_wheel`; a canceled one does not scroll), then scrolls 48 px a step
+(clamped to the page); a cell window moves three lines a step. Only by reading and building: the
+desktop rig (tests/desktop.py) does not turn the wheel. Not done for the desktop's F5 window in
+wave 67 (gweb only): element state, the scroll bars and scrolling keys, selection and the
+clipboard, find in page, tabs.
+
 ## Page scripts' input events (wave 57)
 
 In an F5 graphical browser window, a key byte is first a key event for the page

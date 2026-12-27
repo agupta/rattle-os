@@ -208,7 +208,7 @@ function __dispatch(t, ev) {
 }
 // An event the browser makes (`dom::dispatch_ev`): kind 0 Event, 1 MouseEvent, 2 KeyboardEvent,
 // 3 FocusEvent, 4 InputEvent, 5 UIEvent, 6 SubmitEvent, 7 PopStateEvent, 8 HashChangeEvent,
-// 9 WheelEvent; the rest by position.
+// 9 WheelEvent (wave 67: c the wheel's distance in pixels, d 1 when it turned up: deltaY is -c); the rest by position.
 function __mk(kind, type, bubbles, cancelable, a, b, c, d, e, f, g) {
   var i = { bubbles: bubbles, cancelable: cancelable };
   var m = typeof e === "number" ? e : 0;
@@ -216,7 +216,7 @@ function __mk(kind, type, bubbles, cancelable, a, b, c, d, e, f, g) {
     i.clientX = a; i.clientY = b; i.button = c; i.buttons = d; i.detail = f; i.relatedTarget = g === undefined ? null : g;
     i.ctrlKey = m % 2 === 1; i.shiftKey = Math.floor(m / 2) % 2 === 1; i.altKey = Math.floor(m / 4) % 2 === 1; i.metaKey = Math.floor(m / 8) % 2 === 1;
     i.__sx = window.scrollX || 0; i.__sy = window.scrollY || 0;
-    if (kind === 9) { i.deltaY = c; i.button = 0; i.deltaX = 0; return new WheelEvent(type, i); }
+    if (kind === 9) { i.deltaY = d === 1 ? -c : c; i.button = 0; i.buttons = 0; i.deltaX = 0; return new WheelEvent(type, i); }
     return new MouseEvent(type, i);
   }
   if (kind === 2) {

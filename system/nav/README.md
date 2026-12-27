@@ -191,6 +191,39 @@ unchanged (`browse/web` uses them).
     (newest first) / bookmark (in order) with its title on one line (LF and CR become spaces);
     an entry whose url has a space or a line break (it could not be a link line) is left out.
 
+### Element state, fragments and the wheel (wave 67, interact)
+
+- `gstate` (`src/gstate.rt`): `Gstate { hover, active, keyboard, frag }` (what gweb knows of the
+  pointer and focus), `Session::state_list(dom, html, gs, m)`: the pairs (element, css state
+  code) for `:hover` and `:active` (the node and every element above it), `:focus` (the focused
+  link or control; `:focus-visible` too when the keyboard moved it; `:focus-within` up the tree),
+  `:target` (the URL's fragment, or the one asked for when the load dropped it: the element with
+  that `id`, else the first `a` with that `name`) and `:visited`. `gpage_st`, `gpage_from_st`,
+  `gpage_fresh_st`, `gpage_fresh_from_st` lay out with the state written as css's
+  `state_attr(k)` attributes on the layout copy of the tree (`Gpage::dom`, never the scripts'
+  tree) before `render::lay_out`; the old functions are these with no state.
+- **Visited rule.** A link is visited iff its address (fragment dropped) is in the profile's
+  history and has the page's origin (scheme, host, port: `persist::origin_of`): a page cannot
+  learn by style which other sites were visited. `a:visited` gets the colour #551a8b from a rule
+  added to the UA sheet (sheets[0]), so a page's own rules win; `:link` stops matching (css).
+- **When the state lays out again.** Only the codes some sheet of the page mentions are written
+  (`mentions`: the sheets' and imported sheets' texts, the UA's included, read for `:hover`,
+  `:active`, `:focus`, `:target`; `:visited`/`:link` always, the UA sheet has `a:link`). A state
+  change lays the page out again only if the written list changes (`gpage_fresh_st` compares
+  it). Sound over-approximation: a selector can match differently only through a state it names;
+  a state no sheet names is never written; the same list gives the same tree and so the same
+  styles. Only tested (tests/gweb.py: a move over no element lays nothing out), not proved.
+- `Session::fragment_jump(t)` (`src/history.rt`): a link to a fragment of the page shown when its
+  scripts do not run: the same bytes under the new address as a new entry (`Browser::arrive`, so
+  back returns), no load; gweb then scrolls to the element.
+- `Session::script_wheel(n, x, y, up, px)` (`src/events.rt`): `wheel` (WheelEvent, bubbles,
+  cancelable) at the node; returns whether it was canceled. `Keys::ctrl_held()`; key names `F1`,
+  `F5`.
+
+Only tested, by tests/gweb.py `interact` (pixel for pixel against render_demo with the state's
+style written inline): dumps `hover`, `hoverbox`, `active`, `focus`, `visited`, `target`, `frag`.
+Nothing here is proved beyond safety (no panics, `#![total]`).
+
 ### The graphical browser's page (wave 52, `src/gpage.rt`)
 
 ```rust
@@ -1471,7 +1504,7 @@ bug would be caught.
   unknown address); a target with spaces cannot be a link (doc's link lines end the target at a
   space). Redirects to a relative `Location` are refused by `fetch` (`BadUrl`).
 
-### `:focus` and `:hover` (wave 47, wirecss item 5): not done
+### `:focus` and `:hover` (wave 47, wirecss item 5): not done (done in wave 67 for gweb: see "Element state")
 
 css parses `:focus` and `:hover` (and `:link`, `:active`) as `:never`: its `El` has no state and
 `matches`/`matches_k` take none, so no element can match them whatever nav passes; html's

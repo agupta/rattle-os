@@ -1,9 +1,14 @@
 /* /mouse on the PS/2 mouse (docs/STAGE5.md): reads the packets of moves
  * and clicks the host makes over QMP and prints them in hex; the host
- * checks the line. */
+ * checks the line. Built with -DBYTES=17 as wheel.elf (wave 67): a move,
+ * then the wheel turned one step each way through the monitor's
+ * mouse_move dx dy dz: each turn a packet and its wheel byte, then the
+ * packet of the release (docs/STAGE5.md, /mouse). */
 #include "sys.h"
 
+#ifndef BYTES
 #define BYTES 9                       /* the host makes a move, a press, a release: 3 packets */
+#endif
 static i64 open(const char *path, int flags) { return sys6(257, 0xFFFFFF9C, (i64)path, flags, 0, 0, 0); }
 
 int main(u64 *sp) {

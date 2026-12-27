@@ -636,13 +636,105 @@ whose clauses are unchanged), an SVG image and an inline SVG drawn as the same p
 Clicks and the pointer's node use render's `node_at_s` (`node_under`, `gclick`), painting
 render's `paint_page_f`.
 
+### Interact (wave 67, gweb)
+
+**API added.** `MouseDecoder::wheel(b) -> Option<(bool, usize)>` (≡ `specs.wheel_step`: the
+nucleus's wheel byte, `0xC0 | dz bits 0–2 | sign in bit 4`, read where a packet would start;
+`(down, steps)`), `MouseDecoder::middle()` (≡ bit 2 of the last packet's first byte). The chrome
+(`src/chrome.rt`) gains a tab strip and scroll bars: `Chrome { …, tabbed, tab_a, tab_cur, tab_b,
+vbar, vthumb, vlen, hbar, hthumb, hlen }`, `TAB_H = 24`, `SB_W = 12`, `view_top`, `view_bottom`,
+`view_right` (≡ the specs). The selection and find (`src/select.rt`, `specs/Select.antt`,
+`lemmas/Select.antt`): `Word { off, len, sep }`, `visible(t, ws)` (≡ `specs.vis`), `copy_range(t,
+ws, a, b)` (≡ `specs.copied`), `lowered`, `find_all(q, v)` (≡ `specs.finds`).
+
+**The chrome's geometry, restated.** The tab strip is drawn under the address bar (rows 32–55,
+only with more than one tab), the vertical scroll bar at the right edge of the viewport (12
+columns, only when the page is taller than the viewport), the horizontal one above the status line
+(12 rows, only when the page is wider). Old and new wording of `compose`'s clauses:
+
+- `in_view` — old: `in_view h py = 32 ≤ py && py < h − 24` (rows between the address bar and the
+  status line). New: `in_view c w h px py = view_top c ≤ py && py < view_bottom c h && px <
+  view_right c w`, with `view_top c = 32` (56 with the tab strip), `view_bottom c h = h − 24` (h −
+  36 with the horizontal bar), `view_right c w = w` (w − 12 with the vertical bar).
+- `chrome` — old: *every pixel of a row outside the viewport (`in_view h py ≡ false`) is
+  `chrome_px c w h px py 0`*. New: *every pixel outside the viewport rectangle (`in_view c w h px
+  py ≡ false`: the address bar, the tab strip, the scroll bars, the status line) is `chrome_px c
+  w h px py 0`*, which does not depend on the page or on what the frame held. `chrome_px` is now
+  the status line over the horizontal bar over the vertical bar over the tab strip over the
+  address bar.
+- `page` — old: *a viewport pixel inside the page's rectangle at (0, 32) is the page's (px, py −
+  32)*. New: *a viewport pixel inside the page's rectangle at (0, view_top c) is the page's (px,
+  py − view_top c)*.
+- `padlock` — old and new wording the same: *`c.secure ≡ false` → no pixel outside the viewport
+  has the colour `specs.lock`*; "outside the viewport" now includes the tab strip and the scroll
+  bars (lemma `chrome-no-lock`, restated over the new `in_view`, with `tabs-cover`, `vbar-cover`,
+  `hbar-cover`, `status-cover`: none of their colours is the padlock's).
+- `locked` — unchanged: *`c.secure ≡ true` → every `in_lock` pixel is `specs.lock`* (lemma
+  `chrome-lock`; the padlock stays in the address bar, which nothing is drawn over: `tabs-above`,
+  `vbar-above`, `hbar-above`).
+
+New lemmas (lemmas/Chrome.antt): `tabs-clear`, `vbar-clear`, `hbar-clear` (each leaves viewport
+pixels as they were), `top-ge`, `bottom-le`, `tabs-keep`, `vbar-keep`, `hbar-keep`,
+`after-bar-keep`.
+
+**Selection and find, proved.** The visible text is the page's word frags in layout order (the
+order of the layout's text, which is boxes' `visible_full`: render's `covered`), each word's bytes
+after its separator (a space for a soft wrap opportunity on the same line, a line break for a word
+on a lower line, nothing otherwise): `specs.vis t ws`; without the separators it is `words_text`
+(by construction of `vstep`; not stated as a lemma). The selection is a range [a, b) of offsets
+into it. Theorem (`copy_range`'s contract, `specs.copied`): *the bytes Ctrl+C copies are exactly
+bytes a .. b of the visible text* (`drop a (take b (vis t ws))`), and nothing if the range is not
+in it. Find: `occurs q v i` — the length(q) bytes of v at i equal q with ASCII letters A–Z
+compared as a–z (every other byte as itself; no Unicode case folding). Theorem (`find_all`'s
+contract with lemma `finds-hits`): *the offsets found are exactly `hits q v 0 v`, every i (in
+increasing order, each once) at which q occurs in v; none for an empty query*: every highlighted
+match is an occurrence and none is missed. gweb highlights each found range with the same
+word-to-frag mapping as the selection (only tested).
+
+**Only tested** (tests/gweb.py `interact`, `--interact-only` for just these steps; every dump
+pixel for pixel against render_demo plus the chrome model): the wheel (2 steps down 96 px, one up;
+a page's `wheel` listener gets deltaY ±48 and its `preventDefault` stops the scroll; dumps
+`wheel`, `wheel2`); the long page laid out 1012 wide beside the scroll bar, End/Home/Page
+Down/Down/Page Up/Up, a click on the track (a page), the thumb dragged 100 px, the pointer as a
+hand on a link with the thumb at the bottom (dump `hoverbar`); a link to `#part3` on a page
+without scripts scrolls to it with no load (dump `frag`), back returns to the top, an address
+with `#old` (an `a name`) scrolls to it; a 2000 px page scrolled sideways by Right/Left (the
+horizontal bar; not pixel-checked: render_demo paints at one width); Ctrl+A selects the visible
+text and Ctrl+C copies exactly it (logged; its bytes less separators equal render_demo's words;
+dump `selall`), a drag selects "beta gamma." (dump `selection`), a double click a word; a field:
+typing at the caret after Left Left, Shift+Home, Ctrl+X, End, Ctrl+V (logged values and caret);
+Ctrl+F incremental find of "cat" (2 matches, case ignored), Enter to the second (scrolls),
+Shift+Enter back (dump `find`); tabs: Ctrl+T, a middle click opens a link in a third tab,
+Ctrl+Tab round, find in the first with the strip (dump `findtabs`), F5 reload, F1's shortcut help
+(dump `help`), Ctrl+W twice; element state (nav's `gstate`): `a:hover` with the hand and the
+link in the status line (dump `hover`), `.b:hover` with its `title` in the status line
+(`hoverbox`), `:active` (`active`), `input:focus` after a click (`focus`), `:visited` for the
+same origin only (`visited`), `:target` (`target`). Existing dumps that changed: those of pages
+taller than the viewport now show the scroll bar and are laid out 1012 wide (session dumps `b`,
+`c`, `keys` and any other long page; the model draws the bar from the frame line's `vw`); the
+reference of `misnest` gained a rule colouring its link as visited (its target was visited
+earlier in the session, so gweb draws it `:visited`). Fixed on the way: gweb's profile save now
+loops over short writes (`write_all_at`): the nucleus cuts a disk write at a 64 KiB window, and
+the longer session's log crossed one, which stopped every later save.
+
+**Not established / limits (gweb).** The caret inside a field is kept by gweb (edits are replayed
+to the browser as Backspaces and keys, so browse's typing contracts still describe the field)
+but it is not drawn at its place: render draws the caret at the field's end. `selectionStart`,
+`selectionEnd` and `select()` for scripts: not done. The highlight is by each word's share of
+its frag's width (not glyph advances), so a partly selected word's highlight is approximate;
+gaps between selected words are not highlighted. A hidden tab does not load (switching stops
+the shown tab's load); the cookie jar and the profile are one, held by the shown tab's session
+and handed over on each switch. Reload makes a new history entry (browse's arrival always
+appends). The tab title shows only with two or more tabs (one tab: no strip, as before). The
+`cursor` property is read from `style` attributes only (render keeps no computed `cursor`).
+
 ### Not established (gweb)
 
 - The I/O loop (`gweb/src/main.rt`): proved safe only, as `web/` (the `/net` contract is the same
   code). The mapping from rendered controls and links to the browser's numbers, the status line,
   the focus ring and caret, scrolling, forward and the kept sources are tested, not proved.
-- No mouse wheel (the nucleus's PS/2 decoder reports 3-byte packets only); no text selection; no
-  horizontal scroll (pages are laid out at the viewport's width); no `:hover`/`:focus` styles.
+- (Before wave 67: no wheel, selection, horizontal scroll or `:hover`/`:focus` styles; see
+  "Interact" above for what wave 67 added and its limits.)
 - Empty controls with no placeholder show nothing in render (boxes has no inline boxes for
   controls), so they cannot be clicked; Tab reaches them. Controls draw only their text.
 - Pictures of doc pages are not drawn (the cell view's pictures are), and a page's pictures are

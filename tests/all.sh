@@ -142,6 +142,12 @@ sh tests/editdemo.sh || r=1
 # a move right 10 and down 5 (PS/2 counts up as positive), a left press, a release
 QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
+# (wave 67) the wheel: the same move, then through the monitor the wheel turned one step up and one
+# down (mouse_move dx dy dz); each turn is a packet, its wheel byte (0xC0 | dz bits 0-2 | sign in bit
+# 4: d7 is -1, up; c1 is +1, down), then the release's packet; old readers drop the wheel bytes
+QARGS="-qmp unix:build/wheel.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/wheel.log 'mouse: reading' \
+    && python3 tests/qmp.py hmp build/wheel.qmp 'mouse_move 10 5' 'mouse_move 0 0 1' 'mouse_move 0 0 -1'" \
+    t wheel 0 'mouse: 28 0a fb 08 00 00 d7 08 00 00 08 00 00 c1 08 00 00;mouse ok' build/wheel.elf
 # netd answers ARP and ping on a UDP-backed card; the script stops QEMU itself
 sh tests/qlock.sh timeout 200 python3 tests/netd.py || r=1
 # the IP host fetches three pages over HTTP from the host, then again with frames dropped

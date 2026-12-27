@@ -2747,3 +2747,21 @@ From `image` on the display:
 - **A property not proved can still be tested exhaustively on the model**: boxes'
   `model/props.py` asserts the flex theorems on every container of the random pages (no binary
   needed), with the premise written on the result.
+## From wave 67 (interact: gweb, browse select, nav gstate)
+
+- A spec function used in a lemma by pattern matching must be `abbrev pub` (a plain `pub`
+  definition did not reduce: `hits q v j []` stayed stuck). `length` of a list literal does not
+  reduce either: recurse over a list (one step per element) rather than over `length l` as fuel.
+- `foldl f (j, acc) l` loops over a slice (`for &c in v` with a counter beside) prove with the
+  invariant `foldl f (now.i, now.out) now.c-iterator ≡ foldl f (0, []) now.v.now` plus
+  `now.i + length now.c-iterator ≡ length now.v.now` (for the counter's overflow) and any facts
+  about locals made before the loop (`now.ql ≡ lowered now.q.now`): the default tactic then
+  proves the function. A "found exactly the matches" lemma is then one induction over l
+  generalised over j and acc (`fold-hits`, `append_assoc`).
+- In a non-total binary the prover still treats each call of a pure helper as a new value:
+  `if y < top(g) … (y - top(g)) as u32` leaves goals; bind `let tp = top(g);` once. Give small
+  geometry helpers `ensures { result ≤ N }` so `as u32` casts and sums need no guards.
+- An `ensures` on a `Vec` passed by value names it bare (`specs.vstep t.now out w`), not `out.now`.
+- QMP `send-key` takes qcodes: `#` is `shift-3`; chords like `ctrl-tab`, `shift-ret`; a double
+  click must be sent in one QMP session (two `qmp.py click` runs are > 500 ms apart).
+- An empty `<input>` has a 4-pixel-tall control area in render's geometry: click at its top.

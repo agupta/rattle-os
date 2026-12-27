@@ -1257,7 +1257,7 @@ class Web(model.Browser):
 
 
 # ---- The session.
-QCODES = {":": "shift-semicolon", "/": "slash", ".": "dot", "-": "minus", "_": "shift-minus"}
+QCODES = {":": "shift-semicolon", "/": "slash", ".": "dot", "-": "minus", "_": "shift-minus", "#": "shift-3"}
 
 
 def typed(text):
@@ -1265,7 +1265,7 @@ def typed(text):
 
 
 def key_byte(k):
-    named = {"ret": 10, "backspace": 8, "spc": 32, "shift-semicolon": 58, "slash": 47, "dot": 46, "minus": 45, "shift-minus": 95}
+    named = {"ret": 10, "backspace": 8, "spc": 32, "shift-semicolon": 58, "slash": 47, "dot": 46, "minus": 45, "shift-minus": 95, "shift-3": 35}
     return named[k] if k in named else ord(k)
 
 
