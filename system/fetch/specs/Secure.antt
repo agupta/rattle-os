@@ -40,14 +40,30 @@ Anchored s c = (parse_all s.anchors ≡ Some c.trust.anchors) × (c.trust.now �
 abbrev pub Authed : Core → Type 0
 Authed s = (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
 
+-- Wave 68: a session may carry several fetches one after another (`pool::SecurePool`). Its
+-- verifier's anchors are those given to this fetch, parsed; its validation time (`c.trust.now`,
+-- the time the handshake checked the chain at) is this fetch's time if the session is this
+-- fetch's own (`s.pre ≡ 0`); a session taken over from an earlier fetch keeps the time it was
+-- made at (the pool's `fresh_session` bounds how old it may be).
+abbrev pub AnchoredP : Core → Connection → Type 0
+AnchoredP s c = (parse_all s.anchors ≡ Some c.trust.anchors) × (s.pre ≡ 0 → c.trust.now ≡ s.now)
+
 -- The live session: the fetch holds the TLS connection in slot `s.slot`; the session checks the
--- fetch's host under the anchors and time given; and the parser has read exactly what the session
--- reported (`received`) but the last `ahead` bytes.
+-- fetch's host under the anchors given (`AnchoredP`); and the session's application data
+-- (`received`) is P ++ D ++ ahead, where P is the first `s.pre` bytes (what the session had
+-- reported before this fetch took it over: empty for a session the fetch made itself), D is
+-- exactly what the fetch's parser has read, and `ahead` is reported but not yet given to the
+-- machine. Restated in wave 68: it was `c.received ≡ D ++ ahead` with `Anchored s c` (the case
+-- `s.pre ≡ 0`).
 abbrev pub LiveAhead : Core → List ℕ → Type 0
 LiveAhead s ahead =
-    (c : Connection) × (s.session ≡ Some c) × Anchored s c × (conn s.fetch ≡ Some s.slot)
+    (c : Connection) × (s.session ≡ Some c) × AnchoredP s c × (conn s.fetch ≡ Some s.slot)
       × (s.fetch.transport ≡ Tls) × (c.client.name ≡ s.fetch.host)
-      × (D : List ℕ) × (c.received ≡ D ++ ahead) × Got s.fetch D
+      × (P : List ℕ) × (D : List ℕ) × (length P ≡ s.pre) × (c.received ≡ P ++ D ++ ahead) × Got s.fetch D
+
+-- Wave 68: any session the core holds (live or not) checks against the anchors given.
+abbrev pub SessionAnchored : Core → Type 0
+SessionAnchored s = (c : Connection) → s.session ≡ Some c → parse_all s.anchors ≡ Some c.trust.anchors
 
 -- What `Secure` keeps between steps (`ahead` is [] between steps; inside a step, the application
 -- data the session has reported and the machine has not been given yet):
@@ -56,13 +72,14 @@ LiveAhead s ahead =
 --   session: no request goes out before the server is authenticated;
 -- - an `https:` fetch that holds a connection without a live session (before the TLS handshake
 --   starts) is opening it, and its parser has read nothing;
--- - the machine holds its URL (`HoldsUrl`) and may use TLS.
+-- - the machine holds its URL (`HoldsUrl`) and may use TLS;
+-- - (wave 68) any session held checks against the anchors given.
 abbrev pub BoundAhead : Core → List ℕ → Type 0
 BoundAhead s ahead =
     (s.live ≡ true → LiveAhead s ahead)
       × (s.fetch.transport ≡ Tls → s.fetch.phase ≡ RECEIVING → (s.live ≡ true) × Authed s)
       × (s.fetch.transport ≡ Tls → s.live ≡ false → (k : ℕ) → conn s.fetch ≡ Some k → (s.fetch.phase ≡ OPENING) × Got s.fetch [])
-      × HoldsUrl s.fetch × (s.fetch.tls ≡ true)
+      × HoldsUrl s.fetch × (s.fetch.tls ≡ true) × SessionAnchored s
 
 abbrev pub Bound : Core → Type 0
 Bound s = BoundAhead s []
@@ -84,11 +101,30 @@ UrlHost f = (u : Url) × (parse_url f.url ≡ Some u) × (u.https ≡ true) × (
 -- not, for HEAD or not), the old mode for a fetch not made `modern` (`ModeOk`), where it is
 -- `parse_http D` (lemma `secure-done-old`); and the body is decoded by `decode_all`
 -- (`DecodedFrom`).
+-- Kept word for word in wave 68 as the statement for a fetch on a session of its own; the general
+-- statement is `SecureDoneP` (lemma `secure-done-fresh`: `SecureDoneP s r` and `s.pre ≡ 0` give
+-- `SecureDone s r`).
 abbrev pub SecureDone : Core → HttpResponse → Type 0
 SecureDone s r =
     (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
       × Anchored s c × (c.client.name ≡ s.fetch.host) × UrlHost s.fetch
       × (D : List ℕ) × (E : List ℕ) × (c.received ≡ D ++ E)
+      × (st : Bool) × (h : Bool) × ModeOk s.fetch.modern st h
+      × Decoded (finish (feed (start_with st h) D)) r s.fetch.params.cap
+
+-- THE PADLOCK THEOREM, wave 68 wording, for a session that may have carried earlier fetches: as
+-- `SecureDone`, but the session's validation time is the one it was made at (`AnchoredP`: this
+-- fetch's time when the session is its own), and its application data is P ++ D ++ E with P its
+-- first `s.pre` bytes (reported before this fetch took the session over), r parsed from exactly
+-- D, and E reported after r was complete in the same step. The server name `c.client.name` is
+-- the name the session was made for (`trust`'s `made`, never changed: `name`) and is the
+-- fetch's host, byte for byte: a session is never used for another host, even one its
+-- certificate also covers (no connection coalescing).
+abbrev pub SecureDoneP : Core → HttpResponse → Type 0
+SecureDoneP s r =
+    (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
+      × AnchoredP s c × (c.client.name ≡ s.fetch.host) × UrlHost s.fetch
+      × (P : List ℕ) × (D : List ℕ) × (E : List ℕ) × (length P ≡ s.pre) × (c.received ≡ P ++ D ++ E)
       × (st : Bool) × (h : Bool) × ModeOk s.fetch.modern st h
       × Decoded (finish (feed (start_with st h) D)) r s.fetch.params.cap
 
@@ -135,7 +171,7 @@ Kept (Some c) b = (d : Connection) × (b ≡ Some d) × KeptC c d
 
 -- The rest of the core is unchanged.
 abbrev pub Same : Core → Core → Type 0
-Same s t = (t.slot ≡ s.slot) × (t.anchors ≡ s.anchors) × (t.now ≡ s.now)
+Same s t = (t.slot ≡ s.slot) × (t.anchors ≡ s.anchors) × (t.now ≡ s.now) × (t.pre ≡ s.pre)
 
 -- One step of the machine inside `Secure`: on event ev (`react`), or on a TLS failure with alert
 -- a (`react_fail`); the session kept; the live flag dropped once the machine leaves the slot.
@@ -152,7 +188,7 @@ OpFail s a t res = OpOn s (react_fail s.fetch a) (react_fail s.fetch a).status t
 
 -- A status returned for an `https:` fetch that is a response is as `SecureDone` says.
 abbrev pub DoneOk : Core → Status → Type 0
-DoneOk s res = (r : HttpResponse) → res ≡ Done r → s.fetch.transport ≡ Tls → SecureDone s r
+DoneOk s res = (r : HttpResponse) → res ≡ Done r → s.fetch.transport ≡ Tls → SecureDoneP s r
 
 -- Inside a step on the session's bytes, while its events are given to the machine one by one:
 -- `ahead` is the data of the events not given yet, `acc` the status so far (Pending while the
