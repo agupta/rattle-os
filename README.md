@@ -127,8 +127,13 @@ ruled out by proof, and the rest says honestly that it is only tested.
 ## What it can't do yet
 
 Plenty. No CSS grid, `<canvas>`, audio or video. Web fonts decode but pages don't use them
-yet. No real hardware. The browser has only ever talked to local test servers. The JavaScript
-engine is an interpreter, and it is not fast.
+yet. No real hardware. The JavaScript engine is an interpreter, and it is not fast.
+
+On the real web it is early. Pointed at 18 well-known public pages, the browser reached and
+validated every HTTPS site that answered, but few of them look right yet, and a page the size of
+a Wikipedia article runs it out of memory. [`docs/REALWEB.md`](docs/REALWEB.md) has the full
+account: what each site did, and the defects ranked by how many pages they break, each with a
+small local reproduction. That list is the best place to find something to fix.
 
 ## Running it
 
