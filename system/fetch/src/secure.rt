@@ -18,6 +18,7 @@ use stack::{Input, Output, Stack};
 use std::mem;
 use tcp::State;
 use trust::{Connection, Trust};
+use wire::ResponseParser;
 
 impl Secure {
     /// A fetch of `url` (`http:` or `https:`) that has not started. An `https:` server is
@@ -44,6 +45,10 @@ impl Secure {
                 entropy,
                 used: 0,
                 pre: 0,
+                got: 0,
+                mirror: ResponseParser::new(),
+                sent: 0,
+                up: false,
             },
         }
     }
@@ -68,6 +73,10 @@ impl Secure {
                 entropy,
                 used: 0,
                 pre: 0,
+                got: 0,
+                mirror: ResponseParser::new(),
+                sent: 0,
+                up: false,
             },
         }
     }
@@ -295,14 +304,49 @@ fn op(c: &mut Core, ev: Event, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, tol
         → specs.Ran stack.old (specs.react c.old.fetch ev).todo frames.old told.old stack.new frames.new told.new
     }
 {
+    let bytes = if c.live { data_on(c.slot, &ev) } else { Vec::new() };
+    let before = c.fetch.phase;
     let d = c.fetch.decide(ev);
     let tls = is_tls(&c.fetch);
     let taken = mem::replace(&mut c.session, None);
     let w = wrap(taken, c.live, c.slot, tls, d.0);
     c.session = w.0;
     run(stack, w.1, frames, told);
+    if c.live {
+        c.got = c.got.saturating_add(bytes.len());
+        c.mirror.feed(bytes.as_slice());
+    }
+    if before == crate::OPENING && c.fetch.phase == crate::RECEIVING {
+        c.sent = session_len(&c.session);
+    }
     c.live = c.live && c.fetch.holds(c.slot);
     d.1
+}
+
+/// The bytes event `ev` delivers on slot `k` (`specs.data_for`).
+fn data_on(k: usize, ev: &Event) -> Vec<u8>
+    ensures { result ≡ specs.data_for k ev.now }
+{
+    match ev {
+        Event::Out(Output::Data(j, b)) => {
+            if *j == k {
+                wire::bytes::copy(b.as_slice())
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// How many bytes of application data the session has reported (`specs.rlen`).
+fn session_len(s: &Option<Connection>) -> usize
+    ensures { result ≡ specs.rlen s.now }
+{
+    match s {
+        Some(conn) => conn.received_len(),
+        None => 0,
+    }
 }
 
 /// The machine's reaction to the TLS session's failure with alert `a`.
@@ -435,6 +479,9 @@ fn open(c: &mut Core, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut V
             c.slot = slot;
             c.live = true;
             c.pre = 0;
+            c.got = 0;
+            c.mirror = ResponseParser::with_mode(c.fetch.parser.is_strict(), c.fetch.parser.is_head_only());
+            c.up = false;
             let _old = mem::replace(&mut c.session, Some(conn));
             let mut w = Vec::new();
             w.push(Input::Write(slot, hello));
@@ -460,7 +507,30 @@ fn feed(c: &mut Core, b: Vec<u8>, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, 
         w.push(Input::Write(c.slot, r.0));
         run(stack, w, frames, told);
     }
-    events(c, r.1, stack, frames, told)
+    let st = events(c, r.1, stack, frames, told);
+    up(c, st, stack, frames, told)
+}
+
+/// After the session's events from one TLS input: if the handshake ended among them (`up`) and
+/// the session is still live (no data came after the handshake's end in that input: `one` fails
+/// the fetch on such data), the machine is told the connection is established, and writes its
+/// request.
+fn up(c: &mut Core, st: Status, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    requires bound { specs.Bound c.old }
+    requires done { specs.DoneOk c.old st }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+    ensures pre { c.new.pre ≡ c.old.pre }
+{
+    if c.up {
+        c.up = false;
+        if c.live && authed(c) {
+            let slot = c.slot;
+            return op(c, Event::Out(Output::Status(slot, State::Established)), stack, frames, told);
+        }
+    }
+    st
 }
 
 /// The session's step on bytes `b`.
@@ -512,13 +582,14 @@ fn one(c: &mut Core, e: tls::Event, stack: &mut Stack, frames: &mut Vec<Vec<u8>>
     match e {
         tls::Event::Connected => {
             if authed(c) {
-                op(c, Event::Out(Output::Status(slot, State::Established)), stack, frames, told)
+                c.up = true;
+                Status::Pending
             } else {
                 fail_op(c, 80, stack, frames, told)
             }
         }
         tls::Event::Data(d) => {
-            if authed(c) {
+            if !c.up && c.fetch.phase == crate::RECEIVING && authed(c) {
                 op(c, Event::Out(Output::Data(slot, d)), stack, frames, told)
             } else {
                 fail_op(c, 80, stack, frames, told)
