@@ -15,6 +15,8 @@
                                 "mouse_move 0 0 1": the wheel turned one step)
   qmp.py wheel SOCKET DZ        QMP input-send-event: the wheel turned DZ steps (positive:
                                 down, towards the end of a page), one press and release each
+  qmp.py dblclick SOCKET        (wave 67) two clicks of the left button, 0.1 s apart
+  qmp.py middle SOCKET          (wave 67) a click of the middle button
   qmp.py press SOCKET           QMP input-send-event: press the left button (and hold it)
   qmp.py release SOCKET         QMP input-send-event: release the left button
 
@@ -100,6 +102,13 @@ elif what == "wheel":
     ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"down": down, "button": b}}]}}
     qmp(sys.argv[2], [e for _ in range(abs(dz)) for e in (ev(True), ev(False))], pause=0.1)
+    time.sleep(0.2)
+elif what in ("dblclick", "middle"):
+    # (Wave 67) two clicks of the left button 0.1 s apart; or one click of the middle button
+    b = "middle" if what == "middle" else "left"
+    ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"down": down, "button": b}}]}}
+    qmp(sys.argv[2], [ev(True), ev(False)] * (2 if what == "dblclick" else 1), pause=0.1)
     time.sleep(0.2)
 elif what in ("press", "release"):
     qmp(sys.argv[2], [{"execute": "input-send-event", "arguments": {"events": [

@@ -153,10 +153,35 @@ WHEEL = (b"<!doctype html><html><head><title>Wheel</title><style>body{font-famil
          b"window.addEventListener(\"wheel\", function (e) { e.preventDefault(); n = n + 1;\n"
          b"  document.getElementById(\"h\").textContent = \"Wheel \" + n + \" \" + e.deltaY; console.log(\"wheel \" + n + \" \" + e.deltaY); });\n"
          b"</script>\n</body></html>")
+# (Wave 67) Fragments on a page without scripts (an id and an old a[name]) and a page wider than
+# the viewport.
+FRAG = (b"<!doctype html><html><head><title>Parts</title><style>body{font-family:serif} div{height:600px}"
+        b" h2{color:#a03020}</style></head><body><h1>Parts</h1><p><a href=\"#part3\">to part 3</a></p>"
+        + b"".join(b"<h2 id=\"part%d\">Part %d</h2><div>Text of part %d.</div>" % (i, i, i) for i in range(1, 5))
+        + b"<p><a name=\"old\">An old anchor</a></p><div>The end.</div></body></html>")
+WIDE = (b"<!doctype html><html><head><title>Wide</title></head><body><div style=\"width:2000px\">"
+        b"<p>A page two thousand pixels wide: left side words.</p></div></body></html>")
+# (Wave 67) Text to select and copy; a field to edit at its caret.
+SEL = (b"<!doctype html><html><head><title>Select</title><style>body{font-family:serif;font-size:24px}</style></head>"
+       b"<body><p>Alpha beta gamma.</p><p>Delta epsilon.</p><form action=\"/never\"><p><input type=\"text\" name=\"t\"></p></form></body></html>")
+# (Wave 67) Find in page: two matches of "cat" (one capitalised), the second below the fold.
+FIND = (b"<!doctype html><html><head><title>Find</title><style>body{font-family:serif;font-size:24px} div{height:1500px}</style>"
+        b"</head><body><p>The Cat sat on the mat.</p><div>Filler.</div><p>A cat, at last.</p></body></html>")
+# (Wave 67) Element state: :hover on a link and a box (with a title), :active, :focus, :target,
+# :visited (same origin only). The variants write the state's style inline.
+STATE = (b"<!doctype html><html><head><title>State</title><style>body{font-family:sans-serif;font-size:22px}"
+         b" a{color:#1a5fb4} a:hover{color:#c01c28;text-decoration:none} a.p:visited{color:#26a269}"
+         b" .b{padding:10px;margin:8px 0} .b:hover{background:#f6d32d} .b:active{background:#3584e4;color:#ffffff}"
+         b" input:focus{background:#d0f0d0} #sec:target{background:#ffe0e0}</style></head><body><h1>State</h1>"
+         b"<p><a class=\"p\" href=\"/state2.html\"%s>plain</a> and <a class=\"p\" href=\"" + TLS.encode() + b"/c/02-styled.html\"%s>styled</a></p>"
+         b"<div class=\"b\" title=\"a box with a title\"%s>A box to hover and press</div>"
+         b"<form action=\"/never\"><p>Name: <input type=\"text\" name=\"n\"%s></p></form><p id=\"sec\"%s>The section</p></body></html>")
 ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
 EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted", "/keys.html": KEYS % (b"Not run", b"No key yet"),
          "/mouse.html": MOUSE % (b"No pointer yet", b"box", b"Move the pointer here"),
-         "/spa.html": SPA % b"Not run", "/rect.html": RECT % b"Press r", "/wheel.html": WHEEL % b"No wheel yet",
+         "/spa.html": SPA % b"Not run", "/rect.html": RECT % b"Press r", "/wheel.html": WHEEL % b"No wheel yet", "/frag.html": FRAG, "/wide.html": WIDE, "/sel.html": SEL, "/find.html": FIND,
+         "/state.html": STATE % (b"", b"", b"", b"", b""),
+         "/state2.html": b"<!doctype html><html><head><title>State 2</title></head><body><p>Visited.</p></body></html>",
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
@@ -343,17 +368,41 @@ def disk_image(path, ders):
 class Frame:
     def __init__(self, w=W, h=H):
         self.w, self.h = w, h
+        self.vw, self.top, self.vh = w, BAR_H, h - BAR_H - STATUS_H
         self.s = doccheck.Surface(w, h, 0)
 
-    def view(self, ppm):
-        """Rows 32.. from a render_demo viewport PPM (w x h - 56)."""
+    def view(self, ppm, vw=None, top=BAR_H):
+        """Rows `top`.. from a render_demo viewport PPM (vw x h - top - 24; vw the frame's width
+        unless the vertical scroll bar takes 12 columns, top 56 under a tab strip, wave 67)."""
         data = open(ppm, "rb").read()
         parts = data.split(maxsplit=4)
-        w, vh = self.w, self.h - BAR_H - STATUS_H
+        w, vh = (self.w if vw is None else vw), self.h - top - STATUS_H
+        self.vw, self.top, self.vh = w, top, vh
         assert parts[:4] == [b"P6", str(w).encode(), str(vh).encode(), b"255"], parts[:4]
         body = parts[4]
         for i in range(w * vh):
-            self.s.p[(BAR_H + i // w) * w + i % w] = (body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2]
+            self.s.p[(top + i // w) * self.w + i % w] = (body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2]
+
+    def tabs(self, a, cur, b):
+        """(Wave 67) The tab strip under the address bar (browse's draw_tabs): the labels before
+        the tab shown, its label highlighted, the labels after it."""
+        s = self.s
+        s.fill_rect(0, BAR_H, self.w, TAB_H, TAB_BG)
+        s.text(8, BAR_H + 4, a, TAB_TEXT, TAB_BG)
+        s.text(8 + 8 * len(a), BAR_H + 4, cur, TAB_ON_TEXT, TAB_ON)
+        s.text(8 + 8 * len(a) + 8 * len(cur), BAR_H + 4, b, TAB_TEXT, TAB_BG)
+
+    def vbar(self, height, scroll, vh=None):
+        """(Wave 67) The vertical scroll bar (browse's draw_vbar, gweb's thumb): a 12-pixel track
+        at the right edge of the viewport, an 8-pixel thumb 2 in, its length in proportion to the
+        view (at least 16) and its offset to the scroll."""
+        vh = self.vh if vh is None else vh
+        most = max(0, height - vh)
+        n = vh if vh >= height else vh * vh // height
+        n = min(max(n, 16), vh)
+        off = 0 if most == 0 else (vh - n) * min(scroll, most) // most
+        self.s.fill_rect(self.w - SB_W, self.top, SB_W, vh, TRACK)
+        self.s.fill_rect(self.w - SB_W + 2, self.top + off, 8, n, THUMB)
 
     def button(self, x, a, on):
         bg, fg = (BTN, TEXT) if on else (BTN_OFF, BTN_OFF_TEXT)
@@ -386,7 +435,7 @@ class Frame:
 
     def ring(self, x0, y0, x1, y1, sy):
         """The focus ring (gweb's paint_view) around page rectangle x0..x1, y0..y1, scrolled sy."""
-        if not (y1 > sy and y0 < sy + VIEW_H):
+        if not (y1 > sy and y0 < sy + self.vh):
             return
         top, bot = max(0, y0 - sy - 2), y1 - sy + 2
         left, right = max(0, x0 - 2), x1 + 2
@@ -397,12 +446,29 @@ class Frame:
     def view_fill(self, x, y, rw, rh, c):
         for yy in range(y, y + rh):
             for xx in range(x, x + rw):
-                if 0 <= xx < W and 0 <= yy < VIEW_H:
-                    self.s.p[(yy + BAR_H) * W + xx] = c
+                if 0 <= xx < self.vw and 0 <= yy < self.vh:
+                    self.s.p[(yy + self.top) * W + xx] = c
 
-    def pointer(self, x, y):
-        self.s.fill_rect(x, y, 6, 10, EDGE)
-        self.s.fill_rect(x + 1, y + 1, 4, 8, FILL)
+    def pointer(self, x, y, k=0):
+        """The pointer (gweb's draw_pointer, wave 67): 0 the arrow, 1 the hand, 2 the text beam."""
+        if k == 1:
+            self.s.fill_rect(x, y, 9, 12, EDGE)
+            self.s.fill_rect(x + 1, y + 1, 7, 10, FILL)
+            self.s.fill_rect(x + 4, y + 1, 1, 5, EDGE)
+        elif k == 2:
+            self.s.fill_rect(max(0, x - 2), y, 6 if x >= 2 else 4 + x, 2, EDGE)
+            self.s.fill_rect(x, y, 2, 14, EDGE)
+            self.s.fill_rect(max(0, x - 2), y + 12, 6 if x >= 2 else 4 + x, 2, EDGE)
+        else:
+            self.s.fill_rect(x, y, 6, 10, EDGE)
+            self.s.fill_rect(x + 1, y + 1, 4, 8, FILL)
+
+
+# (Wave 67) gweb's shortcuts (F1).
+SHORTCUTS = b"F5 reload  Esc stop  Ctrl+T/W tab  Ctrl+Tab next  Ctrl+F find  Ctrl+A/C/X/V  wheel  middle-click new tab"
+# (Wave 67) The scroll bars' width and colours (browse's chrome).
+SB_W, TRACK, THUMB = 12, 0xd8dee9, 0x81a1c1
+TAB_H, TAB_BG, TAB_TEXT, TAB_ON, TAB_ON_TEXT = 24, 0x2e3440, 0xd8dee9, 0xeceff4, 0x2e3440
 
 
 def render_view(path, scroll, name, w=W, vh=VIEW_H, focus=None):
@@ -417,6 +483,36 @@ def render_view(path, scroll, name, w=W, vh=VIEW_H, focus=None):
     controls = [(int(a), int(b), int(c), int(d), int(n), e) for a, b, c, d, n, e in
                 re.findall(r"^control (\d+),(\d+) (\d+)x(\d+) (\d+) ?(.*)$", info, re.M)]
     return out, height, links, controls
+
+
+def words_of(path, w=W):
+    """(Wave 67) The page's word frags (x, y, w, h) in layout order, and its words joined."""
+    out = os.path.join(OUT, "words.ppm")
+    r = subprocess.run(["build/render_demo", page_file(path), out, str(w), "--vh", str(VIEW_H), "--fonts", FONTS, "--dump"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    info = r.stdout.decode("latin-1")
+    fr = [tuple(int(v) for v in m) for m in re.findall(r"^F 2 \d+ \d+ (\d+) (\d+) (\d+) (\d+) ", info, re.M)]
+    wm = re.search(r"^W (.*)$", info, re.M)
+    return fr, (wm.group(1) if wm else "")
+
+
+def hl(c, cur=False):
+    """(Wave 67) gweb's selection (and find match) highlight of a pixel; the current find match
+    in orange."""
+    return ((c >> 1) & 0x7f7f7f) + (0x7f4c00 if cur else 0x1a4272)
+
+
+def highlight(f, rects, sy=0):
+    """Highlights page rectangles (x, y, w, h[, current]) on the frame's viewport."""
+    top, vh = f.top, f.vh
+    for r in rects:
+        x, y, w, h = r[:4]
+        cur = len(r) > 4 and r[4]
+        for yy in range(y - sy, y - sy + h):
+            for xx in range(x, x + w):
+                if 0 <= xx < f.vw and 0 <= yy < vh:
+                    i = (yy + top) * W + xx
+                    f.s.p[i] = hl(f.s.p[i], cur)
 
 
 def compare(path, frame, name):
@@ -543,7 +639,8 @@ def by_link(links):
     return out
 
 
-def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, editing=None, focus=None, typing=False, icon=None):
+def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, editing=None, focus=None, typing=False, icon=None,
+               cursor=None, marks=None, tabs=None):
     """Dumps the screen and compares it with the frame composed from render_demo and the model:
     the scroll position and focused link from the browser's last frame line, the status line
     (unless given) the link under the pointer, else the focused link, else the help line. A
@@ -555,20 +652,33 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, edi
         return False
     y = int(info[1])
     got = rig.dump(name)
-    want_view, height, links, controls = render_view(path_on_site, y, name)
+    vm = re.search(r" vw (\d+)", line)
+    vw = int(vm.group(1)) if vm else W
+    tm = re.search(r" tab (\d+)/(\d+)", line)
+    tabbed = tm is not None and int(tm.group(2)) > 1
+    if tabbed != (tabs is not None):
+        print("FAIL gweb: %s: tabs in the frame line %s, the step %s" % (name, tm.group(0) if tm else None, tabs))
+        return False
+    top = BAR_H + (TAB_H if tabbed else 0)
+    vh = H - top - STATUS_H
+    want_view, height, links, controls = render_view(path_on_site, y, name, w=vw, vh=vh)
     if focus is not None:
         # (Wave 62) a focused control's ring is render's (paint_page_f), as render_demo --focus
         # draws it
         node = [c[4] for c in controls if c[5] == focus][0]
-        want_view, height, links, controls = render_view(path_on_site, y, name, focus=node)
+        want_view, height, links, controls = render_view(path_on_site, y, name, w=vw, vh=vh, focus=node)
     f = Frame()
-    f.view(want_view)
+    f.view(want_view, vw, top)
+    if marks:
+        highlight(f, marks, y)
+    if vw < W:
+        f.vbar(height, y)
     numbered = by_link(links)
     if focus is not None:
         fr = [c for c in controls if c[4] == node]
         x0, y0 = min(c[0] for c in fr), min(c[1] for c in fr)
         x1, y1 = max(c[0] + c[2] for c in fr), max(c[1] + c[3] for c in fr)
-        if typing and y1 > y and y0 < y + VIEW_H:
+        if typing and y1 > y and y0 < y + vh:
             last = fr[-1]
             f.view_fill(last[0] + last[2] + 1, last[1] - y, 2, last[3], 0x000000)
     elif info[3] != "none":
@@ -579,19 +689,25 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, edi
         status = HELP
         if info[3] != "none" and focus is None:
             status = b"link: " + resolve(url, numbered[int(info[3])][0]).encode()
-        if BAR_H <= rig.py < BAR_H + VIEW_H:
-            py = rig.py - BAR_H + y
+        if top <= rig.py < top + vh and rig.px < vw:
+            py = rig.py - top + y
             for lx, ly, lw, lh, href in links:
                 if lx <= rig.px < lx + lw and ly <= py < ly + lh:
                     status = b"link: " + resolve(url, href).encode()
                     break
     addr = url.encode() if editing is None else editing.encode() + b"_"
     f.chrome(addr, status, secure, url.startswith("http"), back, fwd, False)
+    if tabs is not None:
+        f.tabs(*tabs)
     if icon is not None:
         # (Wave 62) the page's icon, 16 x 16, at the right end of the address field
         for k, c in enumerate(icon):
             f.s.p[(8 + k // 16) * W + W - 24 + k % 16] = c
-    f.pointer(rig.px, rig.py)
+    cm = re.search(r" cursor (\d)", line)
+    f.pointer(rig.px, rig.py, int(cm.group(1)) if cm else 0)
+    if cursor is not None and (cm is None or int(cm.group(1)) != cursor):
+        print("FAIL gweb: %s: the pointer's shape %s, want %d" % (name, cm.group(1) if cm else None, cursor))
+        return False
     ok = compare(got, f, name)
     if int(info[2]) != height:
         print("FAIL gweb: %s: the browser's page height %s, render_demo's %d" % (name, info[2], height))
@@ -617,6 +733,8 @@ def shown(rig, url, extra=""):
 
 def load(rig, url):
     rig.keys(["g"] + web.typed(url) + ["ret"])
+    # (Wave 67) a load fetches the address without its fragment
+    url = url.split("#")[0]
     got = rig.wait(r"^gweb: (got|failed) " + re.escape(url))
     if got is None:
         return False
@@ -889,6 +1007,252 @@ def interact(rig, server, tls, check):
     rig.quiet(1.5)
     check(check_dump(rig, "wheel2", "/wheel.html?2", wu, False, True, False), "dump wheel2: the canceled wheel did not scroll (scroll 0)")
 
+
+    # Item 3: the scroll bar and keys on the long page (laid out 1012 wide beside its bar).
+    check(load(rig, u), "loaded %s again" % u)
+    l = rig.wait(r"^gweb: shown .* target " + re.escape(u) + " .* vw 1012")
+    check(l is not None, "the long page is laid out 1012 wide, beside the scroll bar")
+    height = int(frame_info(l)[2])
+    most = height - VIEW_H
+    rig.keys(["end"])
+    check(rig.wait(r"^gweb: shown .* scroll %d " % most) is not None, "End scrolled to the bottom (%d)" % most)
+    rig.keys(["home"])
+    check(rig.wait(r"^gweb: shown .* scroll 0 ") is not None, "Home scrolled to the top")
+    rig.keys(["pgdn"])
+    check(rig.wait(r"^gweb: shown .* scroll 672 ") is not None, "Page Down scrolled a page (672)")
+    rig.keys(["down"])
+    check(rig.wait(r"^gweb: shown .* scroll 712 ") is not None, "Down scrolled a line")
+    rig.keys(["pgup"])
+    check(rig.wait(r"^gweb: shown .* scroll 40 ") is not None, "Page Up scrolled a page back")
+    rig.keys(["up"])
+    check(rig.wait(r"^gweb: shown .* scroll 0 ") is not None, "Up scrolled a line back")
+    # A click on the track below the thumb pages down; the thumb dragged down scrolls in proportion.
+    rig.move(1018, BAR_H + 600)
+    rig.click()
+    check(rig.wait(r"^gweb: shown .* scroll 672 ") is not None, "a click on the track below the thumb paged down")
+    vh = VIEW_H
+    n = max(16, vh * vh // height)
+    off = (vh - n) * 672 // most
+    rig.move(1018, BAR_H + off + 4)
+    rig.qmp("press")
+    rig.move(1018, BAR_H + off + 4 + 100)
+    rig.qmp("release")
+    want = min(most, most * (off + 100) // (vh - n))
+    check(rig.wait(r"^gweb: shown .* scroll %d " % want) is not None, "the thumb dragged 100 px scrolled to %d" % want)
+    rig.keys(["end"])
+    rig.wait(r"^gweb: shown .* scroll %d " % most)
+    lk = [l for l in render_view("/long.html", 0, "links", w=1012)[2] if l[4] == "/c/01-plain.html"][0]
+    rig.move(lk[0] + 10, BAR_H + lk[1] - most + 4)
+    rig.quiet(1.5)
+    check(check_dump(rig, "hoverbar", "/long.html", u, False, True, False, cursor=1),
+          "dump hoverbar: the pointer (a hand) on the link at the bottom, the scroll bar's thumb at the bottom")
+    # A link to a fragment of a page without scripts: no load, the view at the part; back
+    # returns to the top; an address with an old a[name] fragment scrolls to it.
+    fu = SITE + "/frag.html"
+    check(load(rig, fu), "loaded %s" % fu)
+    fl = render_view("/frag.html", 0, "links", w=1012)[2][0]
+    rig.mark = len(rig.lines)
+    rig.move(fl[0] + 4, BAR_H + fl[1] + 4)
+    rig.click()
+    l = rig.wait(r"^gweb: shown .* target " + re.escape(fu + "#part3") + r" scroll [1-9]")
+    check(l is not None and not any(x.startswith("gweb: got " + fu) for x in rig.lines[rig.mark:]),
+          "the link to #part3 scrolled to it without a load")
+    rig.move(1016, 758)
+    rig.quiet(1.5)
+    check(check_dump(rig, "frag", "/frag.html", fu + "#part3", False, True, False), "dump frag: the view at part 3")
+    rig.keys(["b"])
+    check(rig.wait(r"^gweb: shown .* target " + re.escape(fu) + r" scroll 0 ") is not None, "back: the page at the top again")
+    check(load(rig, fu + "#old"), "loaded %s#old" % fu)
+    check(rig.wait(r"^gweb: shown .* target " + re.escape(fu) + r" scroll [1-9]") is not None,
+          "an address with the fragment of an a[name] scrolled to it")
+    # A page wider than the viewport: the horizontal bar, Right scrolls sideways.
+    wd = SITE + "/wide.html"
+    check(load(rig, wd), "loaded %s" % wd)
+    rig.keys(["right", "right", "right"])
+    check(rig.wait(r"^gweb: shown .* target " + re.escape(wd) + r" .* xscroll 120 ") is not None, "Right three times scrolled 120 px sideways")
+    rig.keys(["left"])
+    check(rig.wait(r"^gweb: shown .* xscroll 80 ") is not None, "Left scrolled back a line")
+
+    # Item 4: selection and the clipboard. Ctrl+A selects all the visible text; the copy is it
+    # (with spaces and line breaks between the words, nothing else); a drag selects words, a
+    # double click one word; a field is edited at its caret.
+    su = SITE + "/sel.html"
+    check(load(rig, su), "loaded %s" % su)
+    fr, joined_words = words_of("/sel.html")
+    rig.move(1016, 758)
+    rig.keys(["ctrl-a"])
+    l = rig.wait(r"^gweb: selected 0\.\.\d+: ")
+    got = re.sub(r"^gweb: selected \d+\.\.\d+: ", "", l.rstrip("\n")).replace("\\n", "\n") if l else ""
+    check(l is not None and got.replace(" ", "").replace("\n", "") == joined_words and got == "Alpha beta gamma.\nDelta epsilon.",
+          "Ctrl+A selected the visible text: %r" % got)
+    rig.keys(["ctrl-c"])
+    l = rig.wait(r"^gweb: copied \d+ bytes: ")
+    check(l is not None and re.sub(r"^gweb: copied \d+ bytes: ", "", l.rstrip("\n")).replace("\\n", "\n") == got,
+          "Ctrl+C copied exactly the selection")
+    rig.quiet(1.0)
+    check(check_dump(rig, "selall", "/sel.html", su, False, True, False, marks=fr[:5]),
+          "dump selall: every word highlighted")
+    # A drag from the start of "beta" to the right of the first line.
+    bx, by, bw, bh = fr[1]
+    rig.move(bx + 1, BAR_H + by + bh // 2)
+    rig.qmp("press")
+    rig.move(900, BAR_H + by + bh // 2)
+    rig.qmp("release")
+    l = rig.wait(r"^gweb: selected \d+\.\.\d+: beta gamma\.$")
+    check(l is not None, "a drag selected 'beta gamma.'")
+    rig.keys(["ctrl-c"])
+    check(rig.wait(r"^gweb: copied 11 bytes: beta gamma\.$") is not None, "Ctrl+C copied 'beta gamma.'")
+    rig.quiet(1.0)
+    check(check_dump(rig, "selection", "/sel.html", su, False, True, False, marks=fr[1:3], cursor=0),
+          "dump selection: 'beta gamma.' highlighted (the pointer past the line's end: the arrow)")
+    # A double click on "epsilon.".
+    ex, ey, ew, eh = fr[4]
+    rig.move(ex + ew // 2, BAR_H + ey + eh // 2)
+    rig.qmp("dblclick")
+    check(rig.wait(r"^gweb: selected \d+\.\.\d+: epsilon\.$") is not None, "a double click selected the word 'epsilon.'")
+    # The field: typed, the caret moved, a cut and a paste.
+    tx = [c for c in controls_of("/sel.html") if c[5] == "t"][0]
+    rig.move(tx[0] + 4, BAR_H + tx[1] + min(6, tx[3] // 2))
+    rig.click()
+    rig.keys(["h", "e", "l", "l", "o", "left", "left", "x"])
+    check(rig.wait(r"^gweb: field helxlo caret 4$") is not None, "typed at the caret: helxlo, the caret after x")
+    rig.keys(["shift-home"])
+    check(rig.wait(r"^gweb: field helxlo caret 0 from 4$") is not None, "Shift+Home selected the field's first four bytes")
+    rig.keys(["ctrl-x"])
+    check(rig.wait(r"^gweb: copied 4 bytes: helx$") is not None and rig.wait(r"^gweb: field lo caret 0$") is not None,
+          "Ctrl+X cut 'helx' to the clipboard")
+    rig.keys(["end", "ctrl-v"])
+    check(rig.wait(r"^gweb: field lohelx caret 6$") is not None, "Ctrl+V pasted it at the caret (the end)")
+    rig.keys(["esc"])
+
+    # Item 5: find in page (Ctrl+F): incremental, both matches of "cat" (case ignored), Enter
+    # to the second (the view scrolls to it), Shift+Enter back.
+    fdu = SITE + "/find.html"
+    check(load(rig, fdu), "loaded %s" % fdu)
+    ffr, fjoined = words_of("/find.html", 1012)
+    rig.keys(["ctrl-f", "c", "a"])
+    rig.wait(r"^gweb: find ca matches")
+    rig.keys(["t"])
+    l = rig.wait(r"^gweb: find cat matches (.*) at 0$")
+    offs = [int(v) for v in l.split(" matches ")[1].split(" at ")[0].split()] if l else []
+    check(len(offs) == 2 == fjoined.lower().count("cat"), "Ctrl+F, then typing: 'cat' found twice, case ignored: %s" % offs)
+    rig.keys(["ret"])
+    l = rig.wait(r"^gweb: find cat matches .* at 1$")
+    check(l is not None and rig.wait(r"^gweb: shown .* target " + re.escape(fdu) + r" scroll [1-9]") is not None,
+          "Enter went to the second match, the view scrolled to it")
+    rig.keys(["shift-ret"])
+    check(rig.wait(r"^gweb: find cat matches .* at 0$") is not None and rig.wait(r"^gweb: shown .* scroll 0 ") is not None,
+          "Shift+Enter went back to the first, at the top")
+    rig.quiet(1.0)
+    cx, cy, cw, ch = ffr[1]
+    ax, ay, aw, ah = ffr[8]
+    fmarks = [(cx, cy, cw, ch, True), (ax, ay, aw * 3 // 4, ah)]
+    check(check_dump(rig, "find", "/find.html", fdu, False, True, False, marks=fmarks,
+                     status=b"find: cat_  1 of 2   Enter next  Shift+Enter previous  Esc close"),
+          "dump find: the current match orange, the other blue, the count in the status line")
+    rig.keys(["esc"])
+
+    # Item 6: tabs. A new tab (Ctrl+T), a page in it, a link opened in a third tab by a middle
+    # click, Ctrl+Tab round to the first; find there with the tab strip shown; F5 reloads; F1
+    # shows the shortcuts; Ctrl+W closes tabs.
+    rig.keys(["ctrl-t"])
+    check(rig.wait(r"^gweb: tab 2 of 2: about:home$") is not None, "Ctrl+T opened a second tab (the home page)")
+    lu = SITE + "/links.html"
+    check(load(rig, lu), "loaded %s in the second tab" % lu)
+    lk = [l for l in links_of("/links.html") if l[4] == "/c/01-plain.html"][0]
+    rig.move(lk[0] + 3, BAR_H + TAB_H + lk[1] + 3)
+    rig.qmp("middle")
+    check(rig.wait(r"^gweb: tab 3 of 3: about:home$") is not None and shown(rig, SITE + "/c/01-plain.html"),
+          "a middle click on a link opened it in a third tab")
+    rig.keys(["ctrl-tab"])
+    check(rig.wait(r"^gweb: tab 1 of 3: " + re.escape(fdu) + "$") is not None, "Ctrl+Tab went round to the first tab")
+    rig.move(1016, 758)
+    rig.keys(["ctrl-f", "c", "a", "t"])
+    rig.wait(r"^gweb: find cat matches .* at 0$")
+    rig.quiet(1.0)
+    tabs3 = (b"", b" Find ", b"| Links | A plain page ")
+    check(check_dump(rig, "findtabs", "/find.html", fdu, False, True, False, marks=fmarks, tabs=tabs3,
+                     status=b"find: cat_  1 of 2   Enter next  Shift+Enter previous  Esc close"),
+          "dump findtabs: find in the first of three tabs, the tab strip under the address bar")
+    rig.keys(["esc", "f5"])
+    check(rig.wait(r"^gweb: reload " + re.escape(fdu) + "$") is not None and rig.wait(r"^gweb: got " + re.escape(fdu)) is not None,
+          "F5 fetched the page again")
+    rig.quiet(1.0)
+    rig.keys(["f1"])
+    rig.quiet(1.0)
+    check(check_dump(rig, "help", "/find.html", fdu, False, True, False, tabs=tabs3, status=SHORTCUTS),
+          "dump help: F1 shows the shortcuts in the status line")
+    rig.keys(["ctrl-w"])
+    check(rig.wait(r"^gweb: tab 1 of 2: " + re.escape(lu) + "$") is not None, "Ctrl+W closed the first tab: the links tab shown")
+    rig.keys(["ctrl-w"])
+    check(rig.wait(r"^gweb: tab 1 of 1: " + re.escape(SITE + "/c/01-plain.html") + "$") is not None, "Ctrl+W again: one tab left")
+
+    # Item 2: element state through css's state attributes, each pixel-checked against the page
+    # with the state's style written inline.
+    st = SITE + "/state.html"
+
+    def sv(a=b"", b_=b"", c=b"", d=b"", e=b""):
+        return STATE % (a, b_, c, d, e)
+    check(load(rig, TLS + "/c/02-styled.html"), "loaded the styled page over https (a visit of another origin)")
+    check(load(rig, st), "loaded %s" % st)
+    lk = [l for l in links_of("/state.html") if l[4] == "/state2.html"][0]
+    rig.move(lk[0] + 3, BAR_H + lk[1] + 3)
+    check(rig.wait(r"^gweb: laid out " + re.escape(st) + " ") is not None, "the pointer on the link laid the page out again (a:hover)")
+    rig.quiet(1.5)
+    VARIANTS["/state.html?hover"] = sv(b" style=\"color:#c01c28;text-decoration:none\"")
+    check(check_dump(rig, "hover", "/state.html?hover", st, False, True, False, cursor=1),
+          "dump hover: the link under the pointer in its :hover style, the hand, its address in the status line")
+    VARIANTS["/state.html?box"] = sv(c=b" style=\"background:#f6d32d\"")
+    want, _, _, _ = render_view("/state.html?box", 0, "boxat")
+    bx, by, bw, bh = box_rect(want, (0xf6, 0xd3, 0x2d))
+    rig.move(bx + bw - 30, BAR_H + by + bh // 2)
+    rig.wait(r"^gweb: laid out " + re.escape(st) + " ")
+    rig.quiet(1.5)
+    check(check_dump(rig, "hoverbox", "/state.html?box", st, False, True, False, status=b"title: a box with a title", cursor=0),
+          "dump hoverbox: the box under the pointer (.b:hover), its title in the status line")
+    rig.mark = len(rig.lines)
+    rig.qmp("press")
+    check(rig.wait(r"^gweb: laid out " + re.escape(st) + " ") is not None, "the button held on the box laid the page out again (:active)")
+    rig.quiet(1.5)
+    VARIANTS["/state.html?active"] = sv(c=b" style=\"background:#3584e4;color:#ffffff\"")
+    check(check_dump(rig, "active", "/state.html?active", st, False, True, False, status=b"title: a box with a title", cursor=0),
+          "dump active: the box held (.b:active over .b:hover)")
+    rig.mark = len(rig.lines)
+    rig.qmp("release")
+    rig.wait(r"^gweb: laid out " + re.escape(st) + " ")
+    rig.move(1016, 758)
+    rig.quiet(1.5)
+    n_lay = len([l for l in rig.lines if l.startswith("gweb: laid out " + st + " ")])
+    rig.move(1000, 750)
+    rig.quiet(1.0)
+    check(len([l for l in rig.lines if l.startswith("gweb: laid out " + st + " ")]) == n_lay,
+          "a move over no element of the page laid nothing out")
+    nx = [c for c in controls_of("/state.html") if c[5] == "n"][0]
+    rig.move(nx[0] + 4, BAR_H + nx[1] + min(6, nx[3] // 2))
+    rig.click()
+    rig.wait(r"^gweb: shown .* sel 2 ")
+    rig.move(1016, 758)
+    rig.quiet(1.5)
+    VARIANTS["/state.html?focus"] = sv(d=b" style=\"background:#d0f0d0\"")
+    check(check_dump(rig, "focus", "/state.html?focus", st, False, True, False, status=b"typing: Enter submit  Esc stop  Backspace erase", focus="n", typing=True),
+          "dump focus: the field focused by a click (input:focus, the ring, the caret)")
+    # :visited: the plain page (this origin) visited, then back; the https page (another origin)
+    # was visited too but its link does not show it.
+    rig.keys(["esc"])
+    lk = [l for l in links_of("/state.html") if l[4] == "/state2.html"][0]
+    rig.move(lk[0] + 3, BAR_H + lk[1] + 3)
+    rig.click()
+    check(shown(rig, SITE + "/state2.html"), "followed the plain link")
+    rig.move(1016, 758)
+    rig.keys(["b"])
+    check(shown(rig, st), "back to the state page")
+    VARIANTS["/state.html?visited"] = sv(b" style=\"color:#26a269\"")
+    check(check_dump(rig, "visited", "/state.html?visited", st, False, True, True),
+          "dump visited: the visited link of this origin green, the one of another origin not")
+    tu = st + "#sec"
+    check(load(rig, tu), "loaded %s" % tu)
+    VARIANTS["/state.html?target"] = sv(b" style=\"color:#26a269\"", e=b" style=\"background:#ffe0e0\"")
+    check(check_dump(rig, "target", "/state.html?target", st, False, True, False), "dump target: the fragment's element (:target)")
 
 
 def interact_only(rig, server, tls):

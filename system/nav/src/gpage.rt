@@ -8,6 +8,7 @@
 //! The page is laid out again only when one of its inputs changes (`Session::gpage_fresh`).
 
 use crate::Session;
+use crate::gstate::{apply, mentions, no_state, Gstate};
 use crate::resolve::resolve;
 use boxes::{FontSet, Picture};
 use gfx::Surface;
@@ -48,6 +49,10 @@ pub struct Gpage {
     pub page: Rendered,
     pub links: Vec<Link>,
     pub pics: Vec<Picture>,
+    /// (Wave 67) The element state written into `dom` before the layout (`gstate`: node and css
+    /// state code, in `state_list`'s order) and the state codes the page's sheets mention.
+    pub state: Vec<(usize, u8)>,
+    pub mentions: u8,
 }
 
 /// What a page of the graphical browser is laid out from, kept by the browser for the pages it
@@ -104,6 +109,9 @@ pub struct Gbox {
     pub cy0: u32,
     pub cy1: u32,
 }
+
+/// (Wave 67) A rule added to the UA's sheet: visited links keep the look of `a:link`, purple.
+const VISITED_UA: &[u8] = b"a:visited{color:#551a8b;text-decoration:underline}";
 
 /// The focus ring's colour and the caret's.
 pub const FOCUS: u32 = 0x5e81ac;
@@ -688,6 +696,20 @@ impl Session {
     /// Whether `g` is still the layout of the page shown at `vw` × `vh`: the same page, HTML,
     /// sheets, pictures and controls' values.
     pub fn gpage_fresh(&self, g: &Gpage, vw: u32, vh: u32) -> bool {
+        self.gpage_fresh_st(g, vw, vh, &no_state())
+    }
+
+    /// (Wave 67) `gpage_fresh`, and the element state `gs` gives the same state list for the
+    /// codes the page's sheets mention (`gstate`).
+    pub fn gpage_fresh_st(&self, g: &Gpage, vw: u32, vh: u32, gs: &Gstate) -> bool {
+        if !self.gpage_fresh_plain(g, vw, vh) {
+            return false;
+        }
+        let st = self.state_list(&g.dom, g.html.as_slice(), gs, g.mentions);
+        st.as_slice() == g.state.as_slice()
+    }
+
+    fn gpage_fresh_plain(&self, g: &Gpage, vw: u32, vh: u32) -> bool {
         if g.vw != vw || g.vh != vh || g.url.as_slice() != self.browser.target() || g.depth != self.browser.depth() {
             return false;
         }
@@ -716,6 +738,19 @@ impl Session {
     /// whose HTML the session no longer holds, as after going back): the same page, HTML, sheets,
     /// pictures and controls' values.
     pub fn gpage_fresh_from(&self, g: &Gpage, src: &Gsource, vw: u32, vh: u32) -> bool {
+        self.gpage_fresh_from_st(g, src, vw, vh, &no_state())
+    }
+
+    /// (Wave 67) `gpage_fresh_from` with the element state (as `gpage_fresh_st`).
+    pub fn gpage_fresh_from_st(&self, g: &Gpage, src: &Gsource, vw: u32, vh: u32, gs: &Gstate) -> bool {
+        if !self.gpage_fresh_from_plain(g, src, vw, vh) {
+            return false;
+        }
+        let st = self.state_list(&g.dom, g.html.as_slice(), gs, g.mentions);
+        st.as_slice() == g.state.as_slice()
+    }
+
+    fn gpage_fresh_from_plain(&self, g: &Gpage, src: &Gsource, vw: u32, vh: u32) -> bool {
         if g.vw != vw || g.vh != vh || g.url.as_slice() != self.browser.target() || g.depth != self.browser.depth() {
             return false;
         }
@@ -736,6 +771,11 @@ impl Session {
     /// page's with the linked and imported texts fetched (`render::page_sheets`); the pictures are
     /// those kept for each `img`'s `src` resolved against the page's address, else grey.
     pub fn gpage(&self, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage> {
+        self.gpage_st(fonts, vw, vh, &no_state())
+    }
+
+    /// (Wave 67) `gpage` with the element state `gs` written into the layout's tree (`gstate`).
+    pub fn gpage_st(&self, fonts: &FontSet, vw: u32, vh: u32, gs: &Gstate) -> Option<Gpage> {
         if !self.gpage_source() {
             return None;
         }
@@ -746,23 +786,36 @@ impl Session {
             }
             None => dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES),
         };
-        Some(self.lay(fonts, vw, vh, d, live, self.page_html.as_slice(), self.sheet_texts.as_slice(), self.import_texts.as_slice()))
+        Some(self.lay(fonts, vw, vh, d, live, self.page_html.as_slice(), self.sheet_texts.as_slice(), self.import_texts.as_slice(), gs))
     }
 
     /// The page shown laid out from `src` (as `gpage`, with `src`'s HTML parsed and its sheets),
     /// if `src` is of the page shown (same address and depth).
     pub fn gpage_from(&self, src: &Gsource, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage> {
+        self.gpage_from_st(src, fonts, vw, vh, &no_state())
+    }
+
+    /// (Wave 67) `gpage_from` with the element state `gs` (as `gpage_st`).
+    pub fn gpage_from_st(&self, src: &Gsource, fonts: &FontSet, vw: u32, vh: u32, gs: &Gstate) -> Option<Gpage> {
         if src.url.as_slice() != self.browser.target() || src.depth != self.browser.depth() {
             return None;
         }
         let d = dom::parse(src.html.as_slice(), render::MAX_NODES, render::MAX_BYTES);
-        Some(self.lay(fonts, vw, vh, d, false, src.html.as_slice(), src.sheets.as_slice(), src.imports.as_slice()))
+        Some(self.lay(fonts, vw, vh, d, false, src.html.as_slice(), src.sheets.as_slice(), src.imports.as_slice(), gs))
     }
 
-    fn lay(&self, fonts: &FontSet, vw: u32, vh: u32, d: Dom, live: bool, html: &[u8], sheet_texts: &[Vec<u8>], import_texts: &[Vec<u8>]) -> Gpage {
+    fn lay(&self, fonts: &FontSet, vw: u32, vh: u32, d: Dom, live: bool, html: &[u8], sheet_texts: &[Vec<u8>], import_texts: &[Vec<u8>], gs: &Gstate) -> Gpage {
         let mut d = d;
         let fs = fields(&parse(self.browser.bytes()));
         put_values(&mut d, fs.as_slice());
+        // (Wave 67) The element state, for the codes the page's sheets mention.
+        let mut texts = render::page_texts(&d, sheet_texts);
+        for t in import_texts {
+            texts.push(copy(t.as_slice()));
+        }
+        let m = mentions(texts.as_slice());
+        let state = self.state_list(&d, html, gs, m);
+        apply(&mut d, state.as_slice());
         let url = copy(self.browser.target());
         // (Wave 62) Image addresses are resolved against the page's base URL (a `base`
         // element's `href`), and an image with a `srcset` shows the candidate `pick_source` chooses.
@@ -791,7 +844,17 @@ impl Session {
                 None => pics.push(grey()),
             }
         }
-        let sheets = render::page_sheets(&d, sheet_texts, import_texts, vw);
+        let mut sheets = render::page_sheets(&d, sheet_texts, import_texts, vw);
+        // (Wave 67) Visited links keep the UA's link look in their own colour (css's UA sheet has
+        // `a:link` only): a rule of the UA's sheet (the first), so the page's rules win over it.
+        if sheets.len() > 0 {
+            let extra = css::parse(VISITED_UA);
+            let mut ua = sheets.remove(0);
+            for r in extra.rules {
+                ua.rules.push(r);
+            }
+            sheets.insert(0, ua);
+        }
         let sizes = render::sizes_of(pics.as_slice());
         let page = render::lay_out(fonts, &d, sheets.as_slice(), sizes.as_slice(), vw, vh);
         let links = render::links(&d, &page);
@@ -809,6 +872,8 @@ impl Session {
             page,
             links,
             pics,
+            state,
+            mentions: m,
         }
     }
 
@@ -816,12 +881,17 @@ impl Session {
     /// control: a control's element by the number in its field's key (`Dom::control_node`), a
     /// link's `a` element by its target (`Dom::link_node`).
     pub fn glink_node(&self, g: &Gpage, k: usize) -> Option<(usize, bool)> {
+        self.link_node_in(&g.dom, k)
+    }
+
+    /// (Wave 67) `glink_node` in tree `gd`.
+    pub fn link_node_in(&self, gd: &Dom, k: usize) -> Option<(usize, bool)> {
         let d = parse(self.browser.bytes());
         match doc::field_link(&d, k) {
             Some(j) => {
                 let (key, _) = self.browser.field(j);
                 match dom::key_number(key.as_slice()) {
-                    Some(cn) => match g.dom.control_node(cn) {
+                    Some(cn) => match gd.control_node(cn) {
                         Some(n) => Some((n, true)),
                         None => None,
                     },
@@ -830,7 +900,7 @@ impl Session {
             }
             None => {
                 let t = self.browser.link(k);
-                match g.dom.link_node(self.browser.target(), t.as_slice()) {
+                match gd.link_node(self.browser.target(), t.as_slice()) {
                     Some(n) => Some((n, false)),
                     None => None,
                 }
