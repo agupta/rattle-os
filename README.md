@@ -6,10 +6,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/img/browser-https.png" width="820" alt="The rattle-os browser showing a styled page over HTTPS, with a padlock in the address bar">
+  <img src="docs/img/desktop-hn.png" width="820" alt="The rattle-os desktop: Hacker News loaded over HTTPS in a browser window with a padlock in its address bar, next to a file list and a terminal">
 </p>
 
 <p align="center"><i>
+  Hacker News, fetched over HTTPS and drawn by the system's own browser, in a window on its own desktop.<br>
   That padlock is a theorem: it is drawn only when the server was authenticated for the host in the address bar,<br>
   and no page can paint over it.
 </i></p>
@@ -126,12 +127,16 @@ ruled out by proof, and the rest says honestly that it is only tested.
 
 ## What it can't do yet
 
-Plenty. No CSS grid, `<canvas>`, audio or video. Web fonts decode but pages don't use them
-yet. No real hardware. The JavaScript engine is an interpreter, and it is not fast.
+Plenty. No real hardware. No CSS grid or transforms, `<canvas>`, audio or video. Web fonts decode
+but pages don't use them yet, and the browser does not fetch CSS background images yet (which is
+why the vote arrows are missing from Hacker News above). The JavaScript engine is an interpreter,
+and it is not fast; `eval`, class expressions and BigInt are missing. The browser opens a new
+connection for every request. The bundled fonts are wider than most pages expect, so text wraps
+earlier than in other browsers.
 
 On the real web it is early. Pointed at 18 well-known public pages, the browser reached and
-validated every HTTPS site that answered, but few of them look right yet, and a page the size of
-a Wikipedia article runs it out of memory. [`docs/REALWEB.md`](docs/REALWEB.md) has the full
+validated every HTTPS site that answered, but few of them looked right, and a page the size of
+a Wikipedia article ran it out of memory. [`docs/REALWEB.md`](docs/REALWEB.md) has the full
 account: what each site did, and the defects ranked by how many pages they break, each with a
 small local reproduction. That list is the best place to find something to fix.
 
