@@ -164,6 +164,11 @@ colours and margins. Always: the children of `center` get auto side margins (Chr
 end the string or the rule (`hok`), so a page cannot inject CSS through an attribute.
 
 Not mapped: `background` images, `dir`, `hr size`, table `frame`/`rules`, `col span`.
+Hacker News against Chrome after this wave (saved copy, 658, 720 and 1024 px): the same layout
+up to fonts (DejaVu Sans is wider than Chrome's sans, so a few titles wrap their domain at 658 and
+720 px), but the vote arrows are missing (CSS `background-image`, REALWEB defect 3), the 1024 px
+(desktop) layout runs "Hacker News" into "new" (`.hnname`'s `margin-right`: boxes has no
+horizontal margins on inline elements) and its rows are 2 px taller (line heights of the font).
 Written but not yet visible: the hints for image `border` and list `type` (`a`, `i`, `square`, …)
 are in the sheet, but boxes draws no border around an image and only disc and decimal markers
 (`corpus/34-hints-font.html` against Chrome shows both).
