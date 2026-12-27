@@ -130,6 +130,10 @@ chain through `env_k`, `computed_box3`, `fr3`); `ua_sheet3`'s `ensures` and `who
 (`page-ua_sheet3-returns*`). The index theorems (`tagged`, `shown`, `covered`) are kept and
 proved as before: boxes' `text`/`words` cover flex containers (boxes' README, wave 65).
 
+Mutation check (built with `tools/rbuild build //render:render`, then reverted and touched): R4
+`jc_of` (code only) maps css's `right` (10) to flex-start: fails in `items-jc_of` (`≡
+specs.jc_of`).
+
 Restated meaning (wording unchanged): `page_sheets`' `result ≡ specs.page_sheets …` now means
 the box3 reading (`ua_s3`, `mk_sheet w t = record { rules = parse_b3w w t }`; wave 63: `ua_s`,
 `parse_bw`); `items`' `result ≡ specs.items_w …` now cascades with `computed_box3` (wave 63:
