@@ -2784,3 +2784,47 @@ From `image` on the display:
   compute the condition once before the loop into a local (`keep`) and carry `(now.keep ≡ spec
   …) × ((now.self.old.parks ≡ now.args.self.old.parks) ⊎ (now.keep ≡ true))` as the loop
   invariant; give each other function touched on the way a `same` clause for the counter.
+
+## Wave 70 (`paint`: CSS decorations through vector, calc lengths)
+
+- **Loop invariants live in the crate's `invariants` module only**: `given` records
+  (`deco-pic_of = record { loop-i = …; loop-i-measure = … }`) put in a new proofs module were
+  ignored ("has goals that proofs/ doesn't answer", listing even `loop-i-init`); the same records
+  appended to `proofs/Invariants.antt` (with their `from Rattle.<crate>.crate.given use …-given`
+  import) were found.
+- **A `for x in slice` loop needs only `loop-x` (no measure)**; a `while` loop needs both, and a
+  measure must be a term of the record's fields: hoist a bound computed in the condition
+  (`let lim = …; while c < lim`) or the measure cannot name it. A `let mut n = 0` with no type
+  is an `i32`, whose field is a `ℤ`: `16 - now.n` then fails "expected type `ℕ`" — write
+  `let mut n: u64 = 0`.
+- **Narrowing casts are proof goals** (`cast-result : w < 2 ^ 32` for `w as u32`), as are
+  `i64` sums and `0 - x`. In code that is not specified (pixel plumbing), `saturating_add`,
+  `saturating_sub`, `saturating_mul` on both `u64` and `i64`, small helpers with an `ensures`
+  bound (`fn mn(a, b) -> u64 ensures { result ≡ min a b }`, `fn sat8(v) -> u32 ensures
+  { result ≤ 255 }`) and a clamp before each cast discharge them without any proof file.
+- **Hoist `v.len()` out of a loop that writes `v`**: `while j < len_o && j < o.len()` with
+  `let len_o = o.len()` gives a measure (`now.len_o - now.j`) that does not depend on the
+  vector's length staying the same through `o[j] = …`.
+- **A wrapper keeps an old entry point's behaviour without a new theorem**: `display_list`
+  became `dl_x(…, &[], &[])` (the decorated walk with no decorations); its loop invariants
+  moved with it (the `given` record is renamed `paint-dl_x`), and `inside` still follows from
+  `dl_x`'s own clause.
+- **A new operation kind is a new spec fold, not a change of the old one**: `op_px3` (kind 3
+  reads the display list's own pictures, the rest is `op_px`) and `paint_all3` beside
+  `paint_all`; `paint_list` keeps its clause word for word, and the lemma `paint_all3-old`
+  (induction on the list, `rw (op_px3-old …)`) says the two agree when no op is of kind 3.
+- **Headless Chrome for reference pictures without the network**: `--proxy-server=127.0.0.1:9
+  --host-resolver-rules="MAP * ~NOTFOUND" --disable-background-networking
+  --disable-component-update` with `file://` pages and a scratch `--user-data-dir`.
+- **In a `given` record, invariants and measures see arguments differently**: a slice argument
+  is `length now.t.now` in `loop-x` but `length now.t` in `loop-x-measure` (the measure gets
+  values, the invariant references); the checker says "`.now` projects from a record, but this
+  has type `ListOf`" when it is the wrong way round. A function whose loops are all `for` loops
+  over slices with no goals needs no record at all (an empty `record { }` does not type-check).
+- **css's `computed_text3` gives a text property only when its value is one word** (`x3long`
+  takes one word; `box-shadow: 0 4px 12px …` comes back empty): a consumer has to read the
+  winning declaration's text itself (render's `text_fallback`). And css composites translucent
+  colours over 0x101418, so alpha must be recovered from the text if it matters.
+- **Several mutations in one build hide each other at different stages**: a broken lemma fails
+  `contracts` and stops the build before the code's theorems are checked; run lemma mutations
+  apart from code mutations.

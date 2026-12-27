@@ -1,0 +1,1392 @@
+//! Wave 70: CSS painting through `vector` (README "Decorations"): rounded corners, borders of
+//! every style and of a colour per side, box shadows (outer and inset, blurred), linear and radial
+//! gradients, background pictures (size, position, repeat), outlines, opacity, object-fit and
+//! object-position, and text-overflow: ellipsis.
+//!
+//! What a decoration covers is rasterised here, with `vector`'s canvas (exact-area coverage,
+//! `vector::fill` underneath), into a picture the display list keeps (`DisplayList::pics`), drawn
+//! by an operation of kind 3; straight solid parts stay plain fills (kind 0) and background
+//! pictures the caller's pictures (kind 2). The painter (`paint_list_x`) does those operations
+//! exactly as `specs.paint_all3` says, and every operation is made by `push_op`, so it lies
+//! inside the surface (`inside`).
+//!
+//! Positions are biased as `clip` takes them (`BIAS` + the viewport coordinate). A tile, the
+//! area rasterised at a time, is cut to the clip window and the surface, so nothing off screen
+//! is drawn; a long box is drawn as strips along its edges, its inside as plain fills.
+
+use crate::font::Fonts;
+use crate::paint::{dl_x, frag_ops, glyph_ops, paint_list_x, push_op, Clip, BIAS, BIG};
+use crate::width::px_of;
+use crate::{BgLayer, BoxPaint, Deco, DisplayList, Frag, GStop, Layout, Len, Picture};
+use gfx::Surface;
+use vector::{Canvas, Style as VStyle};
+
+// ---------------------------------------------------------------- arithmetic
+
+/// The largest distance (px) a tile's coordinates take.
+const FAR: u64 = 4194304;
+
+/// The largest side of a tile (px; `vector`'s canvas takes 16384).
+const SIDE: u64 = 8192;
+
+fn mn(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+fn mx(a: u64, b: u64) -> u64
+    ensures { result ≡ max a b }
+{
+    if a < b { b } else { a }
+}
+
+fn sb(a: u64, b: u64) -> u64 {
+    a.saturating_sub(b)
+}
+
+/// `a + b` cut at 2^40.
+fn ad(a: u64, b: u64) -> u64
+    ensures { result ≤ 1099511627776 }
+{
+    mn(a.saturating_add(b), BIG)
+}
+
+/// `a · b / c` (0 if c is 0), saturating.
+fn mdv(a: u64, b: u64, c: u64) -> u64 {
+    if c == 0 { 0 } else { a.saturating_mul(b) / c }
+}
+
+fn ip(a: i64, b: i64) -> i64 {
+    a.saturating_add(b)
+}
+
+fn im(a: i64, b: i64) -> i64 {
+    a.saturating_sub(b)
+}
+
+/// Whole pixels as 1/256 px (cut at `FAR`).
+fn k256(v: u64) -> i64 {
+    let m = mn(v, FAR);
+    (m * 256) as i64
+}
+
+/// A biased coordinate relative to `o`, in 1/256 px (cut at ± `FAR`).
+fn rel(v: u64, o: u64) -> i64 {
+    if v >= o { k256(v - o) } else { im(0, k256(o - v)) }
+}
+
+/// A signed pixel offset added to a biased coordinate (cut at 0 and 2^40).
+fn off(v: u64, d: i64) -> u64 {
+    if d >= 0 {
+        ad(v, mn(d as u64, FAR))
+    } else {
+        sb(v, mn(d.unsigned_abs(), FAR))
+    }
+}
+
+/// `|d|`, cut at `FAR`.
+fn mag(d: i64) -> u64 {
+    mn(d.unsigned_abs(), FAR)
+}
+
+fn sat8(v: u64) -> u32
+    ensures { result ≤ 255 }
+{
+    if v < 255 { v as u32 } else { 255 }
+}
+
+/// A colour's alpha byte times `a` / 255.
+fn alpha_of(c: u32, a: u32) -> u32
+    ensures { result ≤ 255 }
+{
+    sat8(((c / 16777216) as u64).saturating_mul(sat8(a as u64) as u64) / 255)
+}
+
+/// A shaded border side's colours, as browsers make them (Blink's `Color::Dark`, `Color::Light`):
+/// with v the largest channel, dark scales the channels by (v - 84) / v, light by
+/// min(255, v + 84) / v (black's light is 0x545454); alpha kept.
+fn dark(c: u32) -> u32 {
+    let r = c / 65536 % 256;
+    let g = c / 256 % 256;
+    let b = c % 256;
+    let v = if r > g { if r > b { r } else { b } } else if g > b { g } else { b };
+    let m = if v > 84 { v - 84 } else { 0 };
+    let d = if v == 0 { 1 } else { v };
+    (c / 16777216) * 16777216 + mn(r as u64 * m as u64 / d as u64, 255) as u32 * 65536 + mn(g as u64 * m as u64 / d as u64, 255) as u32 * 256 + mn(b as u64 * m as u64 / d as u64, 255) as u32
+}
+
+fn light(c: u32) -> u32 {
+    let r = c / 65536 % 256;
+    let g = c / 256 % 256;
+    let b = c % 256;
+    let v = if r > g { if r > b { r } else { b } } else if g > b { g } else { b };
+    if v == 0 {
+        return (c / 16777216) * 16777216 + 0x545454;
+    }
+    let m = if v + 84 < 255 { v + 84 } else { 255 };
+    (c / 16777216) * 16777216 + mn(r as u64 * m as u64 / v as u64, 255) as u32 * 65536 + mn(g as u64 * m as u64 / v as u64, 255) as u32 * 256 + mn(b as u64 * m as u64 / v as u64, 255) as u32
+}
+
+// ---------------------------------------------------------------- rectangles
+
+/// A rectangle in biased coordinates: columns [x0, x1), rows [y0, y1).
+#[derive(Clone, Copy)]
+struct R4 {
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+}
+
+fn r4(x: u64, y: u64, w: u64, h: u64) -> R4 {
+    R4 { x0: mn(x, BIG), y0: mn(y, BIG), x1: ad(x, w), y1: ad(y, h) }
+}
+
+fn rw(r: R4) -> u64 {
+    sb(r.x1, r.x0)
+}
+
+fn rh(r: R4) -> u64 {
+    sb(r.y1, r.y0)
+}
+
+fn meet(a: R4, b: R4) -> R4 {
+    R4 { x0: mx(a.x0, b.x0), y0: mx(a.y0, b.y0), x1: mn(a.x1, b.x1), y1: mn(a.y1, b.y1) }
+}
+
+fn grow(a: R4, d: u64) -> R4 {
+    R4 { x0: sb(a.x0, d), y0: sb(a.y0, d), x1: ad(a.x1, d), y1: ad(a.y1, d) }
+}
+
+/// `a` grown by `d` px on every side (shrunk if `d` is negative; never past its centre).
+fn grow_s(a: R4, d: i64) -> R4 {
+    if d >= 0 {
+        grow(a, mag(d))
+    } else {
+        let m = mag(d);
+        let x0 = mn(ad(a.x0, m), ad(a.x0, rw(a) / 2));
+        let y0 = mn(ad(a.y0, m), ad(a.y0, rh(a) / 2));
+        R4 { x0, y0, x1: mx(sb(a.x1, m), x0), y1: mx(sb(a.y1, m), y0) }
+    }
+}
+
+/// `a` moved by (dx, dy) px.
+fn shift(a: R4, dx: i64, dy: i64) -> R4 {
+    let x0 = off(a.x0, dx);
+    let y0 = off(a.y0, dy);
+    R4 { x0, y0, x1: ad(x0, rw(a)), y1: ad(y0, rh(a)) }
+}
+
+/// `a` with `t`, `r`, `b`, `l` px taken off its sides (never past its centre).
+fn inner(a: R4, t: u64, r: u64, b: u64, l: u64) -> R4 {
+    let x0 = mn(ad(a.x0, l), a.x1);
+    let y0 = mn(ad(a.y0, t), a.y1);
+    R4 { x0, y0, x1: mx(sb(a.x1, r), x0), y1: mx(sb(a.y1, b), y0) }
+}
+
+fn empty(r: R4) -> bool {
+    r.x1 <= r.x0 || r.y1 <= r.y0
+}
+
+fn of_clip(c: Clip) -> R4 {
+    R4 { x0: c.x0, y0: c.y0, x1: c.x1, y1: c.y1 }
+}
+
+fn to_clip(r: R4) -> Clip {
+    Clip { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
+}
+
+/// The part of `r` that can be seen (inside the clip window and the surface), at most `SIDE`
+/// px on a side.
+fn vis(r: R4, cl: Clip, sw: usize, sh: usize) -> R4 {
+    let s = R4 { x0: BIAS, y0: BIAS, x1: ad(BIAS, mn(sw as u64, SIDE)), y1: ad(BIAS, mn(sh as u64, SIDE)) };
+    let m = meet(meet(r, of_clip(cl)), s);
+    R4 { x0: m.x0, y0: m.y0, x1: mn(m.x1, ad(m.x0, SIDE)), y1: mn(m.y1, ad(m.y0, SIDE)) }
+}
+
+// ---------------------------------------------------------------- radii
+
+/// Corner radii in whole pixels, horizontal and vertical, per corner.
+#[derive(Clone, Copy)]
+struct Rad {
+    tlx: u64,
+    tly: u64,
+    trx: u64,
+    try_: u64,
+    brx: u64,
+    bry: u64,
+    blx: u64,
+    bly: u64,
+}
+
+fn rad0() -> Rad {
+    Rad { tlx: 0, tly: 0, trx: 0, try_: 0, brx: 0, bry: 0, blx: 0, bly: 0 }
+}
+
+fn is_round(r: Rad) -> bool {
+    r.tlx > 0 || r.trx > 0 || r.brx > 0 || r.blx > 0
+}
+
+fn rlen(l: Len, base: u64) -> u64 {
+    px_of(l, mn(base, 4294967295))
+}
+
+/// A corner's radii: both 0 if either is.
+fn pair(x: u64, y: u64) -> (u64, u64) {
+    if x == 0 || y == 0 { (0, 0) } else { (mn(x, FAR), mn(y, FAR)) }
+}
+
+fn rad_of(tl: (u64, u64), tr: (u64, u64), br: (u64, u64), bl: (u64, u64)) -> Rad {
+    Rad { tlx: tl.0, tly: tl.1, trx: tr.0, try_: tr.1, brx: br.0, bry: br.1, blx: bl.0, bly: bl.1 }
+}
+
+/// The used radii of a `w × h` border box (CSS Backgrounds 3 §5.5: percentages of the width and
+/// the height; all scaled by one factor when two on a side would overlap).
+fn radii(d: &Deco, w: u64, h: u64) -> Rad {
+    let r = rad_of(
+        pair(rlen(d.r_tl_x, w), rlen(d.r_tl_y, h)),
+        pair(rlen(d.r_tr_x, w), rlen(d.r_tr_y, h)),
+        pair(rlen(d.r_br_x, w), rlen(d.r_br_y, h)),
+        pair(rlen(d.r_bl_x, w), rlen(d.r_bl_y, h)),
+    );
+    // the least of side / (its radii's sum), as n / q
+    let mut n: u64 = 1;
+    let mut q: u64 = 1;
+    let s1 = r.tlx.saturating_add(r.trx);
+    if s1 > 0 && w.saturating_mul(q) < n.saturating_mul(s1) {
+        n = w;
+        q = s1;
+    }
+    let s2 = r.blx.saturating_add(r.brx);
+    if s2 > 0 && w.saturating_mul(q) < n.saturating_mul(s2) {
+        n = w;
+        q = s2;
+    }
+    let s3 = r.tly.saturating_add(r.bly);
+    if s3 > 0 && h.saturating_mul(q) < n.saturating_mul(s3) {
+        n = h;
+        q = s3;
+    }
+    let s4 = r.try_.saturating_add(r.bry);
+    if s4 > 0 && h.saturating_mul(q) < n.saturating_mul(s4) {
+        n = h;
+        q = s4;
+    }
+    if n >= q {
+        r
+    } else {
+        rad_of(
+            pair(mdv(r.tlx, n, q), mdv(r.tly, n, q)),
+            pair(mdv(r.trx, n, q), mdv(r.try_, n, q)),
+            pair(mdv(r.brx, n, q), mdv(r.bry, n, q)),
+            pair(mdv(r.blx, n, q), mdv(r.bly, n, q)),
+        )
+    }
+}
+
+/// The radii of the box `t`, `r`, `b`, `l` px inside: each less the distance to the side it
+/// meets (a corner reaching 0 is square).
+fn rad_in(r: Rad, t: u64, rr: u64, b: u64, l: u64) -> Rad {
+    rad_of(
+        pair(sb(r.tlx, l), sb(r.tly, t)),
+        pair(sb(r.trx, rr), sb(r.try_, t)),
+        pair(sb(r.brx, rr), sb(r.bry, b)),
+        pair(sb(r.blx, l), sb(r.bly, b)),
+    )
+}
+
+/// The radii of a box `d` px outside (`d` > 0; a square corner stays square) or inside.
+fn rad_s(r: Rad, d: i64) -> Rad {
+    if d >= 0 {
+        let m = mag(d);
+        rad_of(
+            if r.tlx > 0 { pair(ad(r.tlx, m), ad(r.tly, m)) } else { (0, 0) },
+            if r.trx > 0 { pair(ad(r.trx, m), ad(r.try_, m)) } else { (0, 0) },
+            if r.brx > 0 { pair(ad(r.brx, m), ad(r.bry, m)) } else { (0, 0) },
+            if r.blx > 0 { pair(ad(r.blx, m), ad(r.bly, m)) } else { (0, 0) },
+        )
+    } else {
+        let m = mag(d);
+        rad_in(r, m, m, m, m)
+    }
+}
+
+// ---------------------------------------------------------------- paths on a tile's canvas
+
+/// π/2, π and 3π/2 as 16.16.
+const HALF_PI: i64 = 102944;
+const PI: i64 = 205887;
+const PI_3_2: i64 = 308831;
+
+/// A quarter of an ellipse (radii `rx`, `ry` px about (cx, cy)) from angle a0 to a1, or a line to
+/// the corner (px, py) if it is square.
+fn corner(c: &mut Canvas, cx: i64, cy: i64, rx: u64, ry: u64, a0: i64, a1: i64, px: i64, py: i64) {
+    if rx > 0 && ry > 0 {
+        let a = mn(rx, FAR);
+        let b = mn(ry, FAR);
+        c.ellipse(cx, cy, a * 256, b * 256, 0, a0, a1, false);
+    } else {
+        c.line_to(px, py);
+    }
+}
+
+/// Adds the rounded rectangle `b` with radii `r`, clockwise, to the path, in the coordinates of
+/// tile `t`.
+fn rr_path(c: &mut Canvas, t: R4, b: R4, r: Rad) {
+    let x0 = rel(b.x0, t.x0);
+    let y0 = rel(b.y0, t.y0);
+    let x1 = rel(b.x1, t.x0);
+    let y1 = rel(b.y1, t.y0);
+    c.move_to(ip(x0, k256(r.tlx)), y0);
+    c.line_to(im(x1, k256(r.trx)), y0);
+    corner(c, im(x1, k256(r.trx)), ip(y0, k256(r.try_)), r.trx, r.try_, 0 - HALF_PI, 0, x1, y0);
+    c.line_to(x1, im(y1, k256(r.bry)));
+    corner(c, im(x1, k256(r.brx)), im(y1, k256(r.bry)), r.brx, r.bry, 0, HALF_PI, x1, y1);
+    c.line_to(ip(x0, k256(r.blx)), y1);
+    corner(c, ip(x0, k256(r.blx)), im(y1, k256(r.bly)), r.blx, r.bly, HALF_PI, PI, x0, y1);
+    c.line_to(x0, ip(y0, k256(r.tly)));
+    corner(c, ip(x0, k256(r.tlx)), ip(y0, k256(r.tly)), r.tlx, r.tly, PI, PI_3_2, x0, y0);
+    c.close_path();
+}
+
+/// Adds the rectangle `b` to the path, in the coordinates of tile `t`.
+fn rect_path(c: &mut Canvas, t: R4, b: R4) {
+    let x0 = rel(b.x0, t.x0);
+    let y0 = rel(b.y0, t.y0);
+    let x1 = rel(b.x1, t.x0);
+    let y1 = rel(b.y1, t.y0);
+    c.move_to(x0, y0);
+    c.line_to(x1, y0);
+    c.line_to(x1, y1);
+    c.line_to(x0, y1);
+    c.close_path();
+}
+
+/// A canvas the size of tile `t`.
+fn canvas(t: R4) -> Canvas {
+    Canvas::new(mn(rw(t), SIDE) as usize, mn(rh(t), SIDE) as usize)
+}
+
+/// The canvas as a picture (straight alpha, 0xAARRGGBB).
+fn pic_of(c: &Canvas) -> Option<Picture> {
+    let w = c.width();
+    let h = c.height();
+    let d = c.get_image_data(0, 0, w, h);
+    let n = d.len();
+    let mut px: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < n && n - i >= 4 {
+        px.push(d[i + 3] as u32 * 16777216 + d[i] as u32 * 65536 + d[i + 1] as u32 * 256 + d[i + 2] as u32);
+        i += 4;
+    }
+    Picture::new(mn(w as u64, SIDE) as u32, mn(h as u64, SIDE) as u32, px)
+}
+
+/// The canvas's alpha channel.
+fn alphas(c: &Canvas) -> Vec<u32> {
+    let w = c.width();
+    let h = c.height();
+    let d = c.get_image_data(0, 0, w, h);
+    let n = d.len();
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < n && n - i >= 4 {
+        out.push(d[i + 3] as u32);
+        i += 4;
+    }
+    out
+}
+
+// ---------------------------------------------------------------- operations
+
+/// Pushes picture `p`, which covers the tile `t` pixel for pixel, as an operation of kind 3 with
+/// opacity `a` (0..255).
+fn emit(dl: &mut DisplayList, t: R4, p: Picture, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let x = mn(t.x0, BIG);
+    let y = mn(t.y0, BIG);
+    let w = mn(rw(t), BIG);
+    let h = mn(rh(t), BIG);
+    let m = dl.pics.len();
+    let a2 = sat8(a as u64);
+    push_op(&mut dl.ops, 3, if x < BIG { x } else { BIG }, if y < BIG { y } else { BIG }, if w < BIG { w } else { BIG }, if h < BIG { h } else { BIG }, a2 * 16777216 + 16777215, m, cl, sw, sh);
+    dl.pics.push(p);
+}
+
+/// Rasterises canvas `c` (tile `t`) and pushes it.
+fn emit_c(dl: &mut DisplayList, t: R4, c: &Canvas, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    match pic_of(c) {
+        Some(p) => emit(dl, t, p, a, cl, sw, sh),
+        None => {}
+    }
+}
+
+/// The rectangle `r` in colour `color` (0xAARRGGBB) at opacity `a`: a plain fill if both are
+/// opaque, else a one-pixel picture stretched over it.
+fn fill_a(dl: &mut DisplayList, r: R4, color: u32, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    if empty(r) || color / 16777216 == 0 || a == 0 {
+        return;
+    }
+    let x = mn(r.x0, BIG);
+    let y = mn(r.y0, BIG);
+    let w = mn(rw(r), BIG);
+    let h = mn(rh(r), BIG);
+    if color / 16777216 >= 255 && a >= 255 {
+        push_op(&mut dl.ops, 0, if x < BIG { x } else { BIG }, if y < BIG { y } else { BIG }, if w < BIG { w } else { BIG }, if h < BIG { h } else { BIG }, color, 0, cl, sw, sh);
+    } else {
+        let mut px: Vec<u32> = Vec::new();
+        px.push(color);
+        match Picture::new(1, 1, px) {
+            Some(p) => emit(dl, r, p, a, cl, sw, sh),
+            None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rounded fills
+
+/// The rounded rectangle `b` (radii `r`) in colour `color` at opacity `a`: square, a plain fill;
+/// else its top and bottom strips rasterised and its middle a plain fill.
+fn rr_fill(dl: &mut DisplayList, b: R4, r: Rad, color: u32, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    if !is_round(r) {
+        fill_a(dl, b, color, a, cl, sw, sh);
+        return;
+    }
+    if color / 16777216 == 0 || a == 0 {
+        return;
+    }
+    let ht = mn(mx(r.tly, r.try_), rh(b));
+    let hb = mn(mx(r.bly, r.bry), sb(rh(b), ht));
+    let top = R4 { x0: b.x0, y0: b.y0, x1: b.x1, y1: ad(b.y0, ht) };
+    let mid = R4 { x0: b.x0, y0: ad(b.y0, ht), x1: b.x1, y1: sb(b.y1, hb) };
+    let bot = R4 { x0: b.x0, y0: sb(b.y1, hb), x1: b.x1, y1: b.y1 };
+    rr_strip(dl, top, b, r, color, a, cl, sw, sh);
+    fill_a(dl, mid, color, a, cl, sw, sh);
+    rr_strip(dl, bot, b, r, color, a, cl, sw, sh);
+}
+
+fn rr_strip(dl: &mut DisplayList, s: R4, b: R4, r: Rad, color: u32, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let t = vis(s, cl, sw, sh);
+    if empty(t) {
+        return;
+    }
+    let mut c = canvas(t);
+    c.set_fill_color(color);
+    c.begin_path();
+    rr_path(&mut c, t, b, r);
+    c.fill(true);
+    emit_c(dl, t, &c, a, cl, sw, sh);
+}
+
+// ---------------------------------------------------------------- borders and outlines
+
+/// A border (or outline): widths, styles (css's codes) and colours per side.
+#[derive(Clone, Copy)]
+struct Bd {
+    wt: u64,
+    wr: u64,
+    wb: u64,
+    wl: u64,
+    st: u8,
+    sr: u8,
+    sb: u8,
+    sl: u8,
+    ct: u32,
+    cr: u32,
+    cb: u32,
+    cl: u32,
+}
+
+fn shows(w: u64, s: u8, c: u32) -> bool {
+    w > 0 && s >= 2 && c / 16777216 != 0
+}
+
+/// A ring: the rounded rectangle `o` less the rounded rectangle `i`, in colour `c`.
+fn ring(c: &mut Canvas, t: R4, o: R4, ro: Rad, i: R4, ri: Rad, col: u32) {
+    c.set_fill_color(col);
+    c.begin_path();
+    rr_path(c, t, o, ro);
+    if !empty(i) {
+        rr_path(c, t, i, ri);
+    }
+    c.fill(false);
+}
+
+/// One side (0 top, 1 right, 2 bottom, 3 left) of the border of box `b` (radii `r`), inner box
+/// `ib` (radii `ir`), with its style `st`, colour `col` and width `w`: drawn under a clip to the
+/// side's part of the ring (from the outer corners to the inner ones).
+fn side(c: &mut Canvas, t: R4, b: R4, r: Rad, bd: Bd, ib: R4, ir: Rad, s: u8, st: u8, col: u32, w: u64) {
+    if !shows(w, st, col) {
+        return;
+    }
+    c.save();
+    c.begin_path();
+    let ox0 = rel(b.x0, t.x0);
+    let oy0 = rel(b.y0, t.y0);
+    let ox1 = rel(b.x1, t.x0);
+    let oy1 = rel(b.y1, t.y0);
+    let ix0 = rel(ib.x0, t.x0);
+    let iy0 = rel(ib.y0, t.y0);
+    let ix1 = rel(ib.x1, t.x0);
+    let iy1 = rel(ib.y1, t.y0);
+    // the side's part: from its outer corners to the inner ones, then to the box's centre (the
+    // four parts tile the box, split along the corners' diagonals)
+    let mx_ = ip(ox0, im(ox1, ox0) / 2);
+    let my_ = ip(oy0, im(oy1, oy0) / 2);
+    if s == 0 {
+        c.move_to(ox0, oy0);
+        c.line_to(ox1, oy0);
+        c.line_to(ix1, iy0);
+        c.line_to(mx_, my_);
+        c.line_to(ix0, iy0);
+    } else if s == 1 {
+        c.move_to(ox1, oy0);
+        c.line_to(ox1, oy1);
+        c.line_to(ix1, iy1);
+        c.line_to(mx_, my_);
+        c.line_to(ix1, iy0);
+    } else if s == 2 {
+        c.move_to(ox1, oy1);
+        c.line_to(ox0, oy1);
+        c.line_to(ix0, iy1);
+        c.line_to(mx_, my_);
+        c.line_to(ix1, iy1);
+    } else {
+        c.move_to(ox0, oy1);
+        c.line_to(ox0, oy0);
+        c.line_to(ix0, iy0);
+        c.line_to(mx_, my_);
+        c.line_to(ix0, iy1);
+    }
+    c.close_path();
+    c.clip(true);
+    // the box halfway through the border, and a third and two thirds through
+    let mb = inner(b, bd.wt / 2, bd.wr / 2, bd.wb / 2, bd.wl / 2);
+    let mr = rad_in(r, bd.wt / 2, bd.wr / 2, bd.wb / 2, bd.wl / 2);
+    let lit = s == 0 || s == 3;
+    if st == 3 || st == 4 {
+        // dotted: round dots one width across, a width apart; dashed: dashes three widths long
+        c.set_stroke_color(col);
+        let wf = mn(w, FAR);
+        c.set_line_width(wf * 256);
+        let mut ds: Vec<u64> = Vec::new();
+        if st == 3 {
+            c.set_cap(1);
+            ds.push(1);
+            ds.push(sb(wf * 512, 1));
+        } else {
+            ds.push(wf * 768);
+            ds.push(wf * 768);
+        }
+        c.set_dash(ds.as_slice(), 0);
+        c.begin_path();
+        rr_path(c, t, mb, mr);
+        c.stroke();
+    } else if st == 5 && w >= 3 {
+        let o2 = inner(b, bd.wt / 3, bd.wr / 3, bd.wb / 3, bd.wl / 3);
+        let r2 = rad_in(r, bd.wt / 3, bd.wr / 3, bd.wb / 3, bd.wl / 3);
+        let i2 = inner(b, bd.wt - bd.wt / 3, bd.wr - bd.wr / 3, bd.wb - bd.wb / 3, bd.wl - bd.wl / 3);
+        let j2 = rad_in(r, bd.wt - bd.wt / 3, bd.wr - bd.wr / 3, bd.wb - bd.wb / 3, bd.wl - bd.wl / 3);
+        ring(c, t, b, r, o2, r2, col);
+        ring(c, t, i2, j2, ib, ir, col);
+    } else if st == 6 || st == 7 {
+        // groove: the outer half dark at the top and left, light at the bottom and right; ridge
+        // the other way
+        let outer_dark = (st == 6) == lit;
+        ring(c, t, b, r, mb, mr, if outer_dark { dark(col) } else { light(col) });
+        ring(c, t, mb, mr, ib, ir, if outer_dark { light(col) } else { dark(col) });
+    } else if st == 8 {
+        ring(c, t, b, r, ib, ir, if lit { dark(col) } else { light(col) });
+    } else if st == 9 {
+        ring(c, t, b, r, ib, ir, if lit { light(col) } else { dark(col) });
+    } else {
+        ring(c, t, b, r, ib, ir, col);
+    }
+    c.restore();
+}
+
+/// The border `bd` of box `b` (radii `r`) on tile `t`'s canvas.
+fn draw_border(c: &mut Canvas, t: R4, b: R4, r: Rad, bd: Bd) {
+    let ib = inner(b, bd.wt, bd.wr, bd.wb, bd.wl);
+    let ir = rad_in(r, bd.wt, bd.wr, bd.wb, bd.wl);
+    side(c, t, b, r, bd, ib, ir, 0, bd.st, bd.ct, bd.wt);
+    side(c, t, b, r, bd, ib, ir, 1, bd.sr, bd.cr, bd.wr);
+    side(c, t, b, r, bd, ib, ir, 2, bd.sb, bd.cb, bd.wb);
+    side(c, t, b, r, bd, ib, ir, 3, bd.sl, bd.cl, bd.wl);
+}
+
+fn border_tile(dl: &mut DisplayList, s: R4, b: R4, r: Rad, bd: Bd, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let t = vis(s, cl, sw, sh);
+    if empty(t) {
+        return;
+    }
+    let mut c = canvas(t);
+    draw_border(&mut c, t, b, r, bd);
+    emit_c(dl, t, &c, a, cl, sw, sh);
+}
+
+/// The border `bd` of box `b` (radii `r`) at opacity `a`: square, solid sides as plain fills
+/// (as `box_ops` draws them); else rasterised in four strips along the sides.
+fn border(dl: &mut DisplayList, b: R4, r: Rad, bd: Bd, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let solid = (bd.wt == 0 || bd.st == 2) && (bd.wr == 0 || bd.sr == 2) && (bd.wb == 0 || bd.sb == 2) && (bd.wl == 0 || bd.sl == 2);
+    if !is_round(r) && solid {
+        let h = rh(b);
+        let w = rw(b);
+        if shows(bd.wt, bd.st, bd.ct) {
+            fill_a(dl, R4 { x0: b.x0, y0: b.y0, x1: b.x1, y1: ad(b.y0, mn(bd.wt, h)) }, bd.ct, a, cl, sw, sh);
+        }
+        if shows(bd.wb, bd.sb, bd.cb) {
+            fill_a(dl, R4 { x0: b.x0, y0: sb(b.y1, mn(bd.wb, h)), x1: b.x1, y1: b.y1 }, bd.cb, a, cl, sw, sh);
+        }
+        let y0 = ad(b.y0, mn(bd.wt, h));
+        let y1 = mx(sb(b.y1, mn(bd.wb, h)), y0);
+        if shows(bd.wl, bd.sl, bd.cl) {
+            fill_a(dl, R4 { x0: b.x0, y0, x1: ad(b.x0, mn(bd.wl, w)), y1 }, bd.cl, a, cl, sw, sh);
+        }
+        if shows(bd.wr, bd.sr, bd.cr) {
+            fill_a(dl, R4 { x0: sb(b.x1, mn(bd.wr, w)), y0, x1: b.x1, y1 }, bd.cr, a, cl, sw, sh);
+        }
+        return;
+    }
+    let ht = mn(mx(bd.wt, mx(r.tly, r.try_)), rh(b));
+    let hb = mn(mx(bd.wb, mx(r.bly, r.bry)), sb(rh(b), ht));
+    let wl = mn(mx(bd.wl, mx(r.tlx, r.blx)), rw(b));
+    let wr = mn(mx(bd.wr, mx(r.trx, r.brx)), sb(rw(b), wl));
+    let y0 = ad(b.y0, ht);
+    let y1 = mx(sb(b.y1, hb), y0);
+    border_tile(dl, R4 { x0: b.x0, y0: b.y0, x1: b.x1, y1: y0 }, b, r, bd, a, cl, sw, sh);
+    border_tile(dl, R4 { x0: b.x0, y0: y1, x1: b.x1, y1: b.y1 }, b, r, bd, a, cl, sw, sh);
+    border_tile(dl, R4 { x0: b.x0, y0, x1: ad(b.x0, wl), y1 }, b, r, bd, a, cl, sw, sh);
+    border_tile(dl, R4 { x0: sb(b.x1, wr), y0, x1: b.x1, y1 }, b, r, bd, a, cl, sw, sh);
+}
+
+// ---------------------------------------------------------------- shadows
+
+/// One box-blur pass of radius `r` along the rows (`across`) or the columns of the `w × h`
+/// alphas `v`.
+fn blur1(v: &Vec<u32>, w: usize, h: usize, r: usize, across: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let n = v.len();
+    let mut z = 0;
+    while z < n {
+        out.push(0);
+        z += 1;
+    }
+    let lines = if across { h } else { w };
+    let len = if across { w } else { h };
+    let win = (r as u64).saturating_mul(2).saturating_add(1);
+    let mut li: usize = 0;
+    while li < lines {
+        // the sum of the window around position 0
+        let mut s: u64 = 0;
+        let mut j: usize = 0;
+        while j <= r && j < len {
+            let ix = if across { li.saturating_mul(w).saturating_add(j) } else { j.saturating_mul(w).saturating_add(li) };
+            if ix < n {
+                s = s.saturating_add(v[ix] as u64);
+            }
+            j += 1;
+        }
+        let mut p: usize = 0;
+        while p < len {
+            let ix = if across { li.saturating_mul(w).saturating_add(p) } else { p.saturating_mul(w).saturating_add(li) };
+            if ix < out.len() {
+                out[ix] = sat8(s / win);
+            }
+            // slide: add p + r + 1, drop p - r
+            let a = p.saturating_add(r).saturating_add(1);
+            if a < len {
+                let ia = if across { li.saturating_mul(w).saturating_add(a) } else { a.saturating_mul(w).saturating_add(li) };
+                if ia < n {
+                    s = s.saturating_add(v[ia] as u64);
+                }
+            }
+            if p >= r {
+                let d = p - r;
+                let id = if across { li.saturating_mul(w).saturating_add(d) } else { d.saturating_mul(w).saturating_add(li) };
+                if id < n {
+                    s = s.saturating_sub(v[id] as u64);
+                }
+            }
+            p += 1;
+        }
+        li += 1;
+    }
+    out
+}
+
+/// Three box-blur passes of radius `r` each way (close to a Gaussian blur).
+fn blur(v: Vec<u32>, w: usize, h: usize, r: usize) -> Vec<u32> {
+    if r == 0 {
+        return v;
+    }
+    let a = blur1(&v, w, h, r, true);
+    let b = blur1(&a, w, h, r, true);
+    let c = blur1(&b, w, h, r, true);
+    let d = blur1(&c, w, h, r, false);
+    let e = blur1(&d, w, h, r, false);
+    blur1(&e, w, h, r, false)
+}
+
+/// The radius of each of the three box-blur passes for a CSS blur radius `b` (its Gaussian's
+/// standard deviation is b / 2; three boxes of width 0.94 b approximate it).
+fn pass_r(b: u64) -> u64 {
+    let c = mn(b, 1 << 20);
+    mn((c * 94 + 50) / 100 / 2, 256)
+}
+
+/// A shadow's colour `col` through the alphas `av` (tile `e`, which holds the output tile `t`),
+/// times the coverage `keep` (tile `t`; for an outer shadow 255 less the border box's), as a
+/// picture of `t`.
+fn shade_pic(av: &Vec<u32>, e: R4, t: R4, keep: &Vec<u32>, col: u32) -> Option<Picture> {
+    let ew = rw(e);
+    let tw = mn(rw(t), SIDE);
+    let th = mn(rh(t), SIDE);
+    let dx = sb(t.x0, e.x0);
+    let dy = sb(t.y0, e.y0);
+    let ca = col / 16777216;
+    let rgb = col % 16777216;
+    let mut px: Vec<u32> = Vec::new();
+    let mut y: u64 = 0;
+    while y < th {
+        let mut x: u64 = 0;
+        while x < tw {
+            let ei = y.saturating_add(dy).saturating_mul(ew).saturating_add(x.saturating_add(dx)) as usize;
+            let ti = y.saturating_mul(tw).saturating_add(x) as usize;
+            let s = if ei < av.len() { av[ei] } else { 0 };
+            let k = if ti < keep.len() { keep[ti] } else { 0 };
+            let a = sat8((s as u64).saturating_mul(sat8(k as u64) as u64).saturating_mul(sat8(ca as u64) as u64) / 65025);
+            px.push(a * 16777216 + rgb);
+            x += 1;
+        }
+        y += 1;
+    }
+    Picture::new(tw as u32, th as u32, px)
+}
+
+/// An outer shadow on tile `t`: the shape (box `sp`, radii `sr`) blurred (pass radius `pr`),
+/// outside the border box `b` (radii `r`).
+fn outer_tile(dl: &mut DisplayList, s: R4, sp: R4, sr: Rad, pr: u64, b: R4, r: Rad, col: u32, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let t = vis(s, cl, sw, sh);
+    if empty(t) {
+        return;
+    }
+    let m = pr.saturating_mul(3).saturating_add(1);
+    let e0 = grow(t, m);
+    let e = R4 { x0: e0.x0, y0: e0.y0, x1: mn(e0.x1, ad(e0.x0, SIDE)), y1: mn(e0.y1, ad(e0.y0, SIDE)) };
+    let mut c = canvas(e);
+    c.set_fill_color(0xffffffff);
+    c.begin_path();
+    rr_path(&mut c, e, sp, sr);
+    c.fill(true);
+    let av = blur(alphas(&c), mn(rw(e), SIDE) as usize, mn(rh(e), SIDE) as usize, pr as usize);
+    let mut k = canvas(t);
+    k.set_fill_color(0xffffffff);
+    k.begin_path();
+    rect_path(&mut k, t, grow(t, 2));
+    rr_path(&mut k, t, b, r);
+    k.fill(false);
+    let keep = alphas(&k);
+    match shade_pic(&av, e, t, &keep, col) {
+        Some(p) => emit(dl, t, p, a, cl, sw, sh),
+        None => {}
+    }
+}
+
+/// An inset shadow on tile `t` (inside the padding box `pb`, radii `pr0`): the padding box less
+/// the hole (`hole`, radii `hr`), blurred, inside the padding box.
+fn inset_tile(dl: &mut DisplayList, pb: R4, prad: Rad, hole: R4, hr: Rad, pr: u64, col: u32, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let t = vis(pb, cl, sw, sh);
+    if empty(t) {
+        return;
+    }
+    let m = pr.saturating_mul(3).saturating_add(1);
+    let e0 = grow(t, m);
+    let e = R4 { x0: e0.x0, y0: e0.y0, x1: mn(e0.x1, ad(e0.x0, SIDE)), y1: mn(e0.y1, ad(e0.y0, SIDE)) };
+    let mut c = canvas(e);
+    c.set_fill_color(0xffffffff);
+    c.begin_path();
+    rect_path(&mut c, e, grow(e, 2));
+    if !empty(hole) {
+        rr_path(&mut c, e, hole, hr);
+    }
+    c.fill(false);
+    let av = blur(alphas(&c), mn(rw(e), SIDE) as usize, mn(rh(e), SIDE) as usize, pr as usize);
+    let mut k = canvas(t);
+    k.set_fill_color(0xffffffff);
+    k.begin_path();
+    rr_path(&mut k, t, pb, prad);
+    k.fill(true);
+    let keep = alphas(&k);
+    match shade_pic(&av, e, t, &keep, col) {
+        Some(p) => emit(dl, t, p, a, cl, sw, sh),
+        None => {}
+    }
+}
+
+/// The shadows of `d` on box `b` (radii `r`; padding box `pb`, radii `prad`), outer ones
+/// (`inset` false) or inset ones, the last listed first (the first is on top).
+fn shadows(dl: &mut DisplayList, d: &Deco, inset: bool, b: R4, r: Rad, pb: R4, prad: Rad, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let mut i = d.shadows.len();
+    while i > 0 {
+        i -= 1;
+        if i < d.shadows.len() {
+            let s = d.shadows[i];
+            if s.inset == inset && s.color / 16777216 != 0 {
+                let pr = pass_r(s.blur as u64);
+                if !inset {
+                    let sp = grow_s(shift(b, s.x as i64, s.y as i64), s.spread as i64);
+                    let sr = rad_s(r, s.spread as i64);
+                    let m = pr.saturating_mul(3).saturating_add(1);
+                    let ext = grow(sp, m);
+                    // the parts outside the border box: strips along its sides, its corners'
+                    // curves included
+                    let ht = mx(r.tly, r.try_);
+                    let hb = mx(r.bly, r.bry);
+                    let wl = mx(r.tlx, r.blx);
+                    let wr = mx(r.trx, r.brx);
+                    let ty = mn(ad(b.y0, ht), b.y1);
+                    let by = mx(sb(b.y1, hb), ty);
+                    outer_tile(dl, R4 { x0: ext.x0, y0: ext.y0, x1: ext.x1, y1: ty }, sp, sr, pr, b, r, s.color, a, cl, sw, sh);
+                    outer_tile(dl, R4 { x0: ext.x0, y0: by, x1: ext.x1, y1: ext.y1 }, sp, sr, pr, b, r, s.color, a, cl, sw, sh);
+                    outer_tile(dl, R4 { x0: ext.x0, y0: ty, x1: mn(ad(b.x0, wl), ext.x1), y1: by }, sp, sr, pr, b, r, s.color, a, cl, sw, sh);
+                    outer_tile(dl, R4 { x0: mx(sb(b.x1, wr), ext.x0), y0: ty, x1: ext.x1, y1: by }, sp, sr, pr, b, r, s.color, a, cl, sw, sh);
+                } else {
+                    let hole = grow_s(shift(pb, s.x as i64, s.y as i64), im(0, s.spread as i64));
+                    let hr = rad_s(prad, im(0, s.spread as i64));
+                    inset_tile(dl, pb, prad, hole, hr, pr, s.color, a, cl, sw, sh);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- gradients
+
+/// sin of `x` hundredths of a degree (0 ≤ x ≤ 18000), times 65536 (Bhaskara's approximation,
+/// within 0.002).
+fn sin_h(x: u64) -> u64 {
+    let x = mn(x, 18000);
+    let p = x.saturating_mul(18000 - x);
+    let d = sb(405000000, p);
+    if d == 0 { 65536 } else { p.saturating_mul(262144).saturating_add(d / 2) / d }
+}
+
+/// sin and cos of an angle in hundredths of a degree (any), times 65536, with their signs.
+fn sincos(a: u64) -> (i64, i64) {
+    let a = a % 36000;
+    let s = if a <= 18000 { mn(sin_h(a), 65536) as i64 } else { im(0, mn(sin_h(a - 18000), 65536) as i64) };
+    let b = (a + 9000) % 36000;
+    let c = if b <= 18000 { mn(sin_h(b), 65536) as i64 } else { im(0, mn(sin_h(b - 18000), 65536) as i64) };
+    (s, c)
+}
+
+/// atan2(h, w) in hundredths of a degree (0 .. 9000), by bisection on `sin_h`.
+fn atan_h(h: u64, w: u64) -> u64
+    ensures { result ≤ 9000 }
+{
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 9000;
+    let mut n: u64 = 0;
+    while n < 16 {
+        let m = lo / 2 + hi / 2;
+        // tan m < h / w  ⇔  sin m · w < cos m · h
+        let s = sin_h(m);
+        let c = sin_h(m.saturating_add(9000));
+        if s.saturating_mul(w) < c.saturating_mul(h) {
+            lo = m;
+        } else {
+            hi = m;
+        }
+        n += 1;
+    }
+    mn(lo, 9000)
+}
+
+/// A stop's offset (16.16 of the gradient line `len` px).
+fn stop_off(s: GStop, len: u64) -> u64 {
+    if s.px {
+        mn(mdv(s.pos as u64, 65536, mx(len, 1)), 1 << 24)
+    } else {
+        mn((s.pos as u64).saturating_mul(65536) / 10000, 1 << 24)
+    }
+}
+
+/// The used offsets of the stops (CSS Images 3 §3.5.3): the first at 0 if not given, the last at
+/// 1, none before the one before it, missing ones spaced evenly between their neighbours.
+fn offsets(st: &Vec<GStop>, len: u64) -> Vec<u64> {
+    let n = st.len();
+    let mut o: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let s = st[i];
+        let v = if s.has { stop_off(s, len) } else if i == 0 { 0 } else if i + 1 == n { 65536 } else { 1 << 30 };
+        o.push(v);
+        i += 1;
+    }
+    // no stop before the one before it
+    let len_o = o.len();
+    let mut j = 0;
+    let mut most: u64 = 0;
+    while j < len_o && j < o.len() {
+        if o[j] != 1 << 30 {
+            if o[j] < most {
+                o[j] = most;
+            }
+            most = o[j];
+        }
+        j += 1;
+    }
+    // missing ones evenly between the given ones
+    let mut k = 0;
+    while k < len_o && k < o.len() {
+        if o[k] == 1 << 30 {
+            let a = if k > 0 { o[k - 1] } else { 0 };
+            let mut e = k + 1;
+            while e < len_o && e < o.len() && o[e] == 1 << 30 {
+                e += 1;
+            }
+            let b = if e < o.len() { o[e] } else { a };
+            let span = ((e - k) as u64).saturating_add(1);
+            let mut q = k;
+            while q < e && q < o.len() {
+                o[q] = a.saturating_add(sb(b, a).saturating_mul((q - k) as u64 + 1) / span);
+                q += 1;
+            }
+            k = e;
+        } else {
+            k += 1;
+        }
+    }
+    o
+}
+
+/// The stops of a gradient onto style `g`; a repeating one's stops are repeated over [0, 1].
+fn add_stops(g: &mut VStyle, l: &BgLayer, len: u64, a: u32) {
+    let o = offsets(&l.stops, len);
+    let n = if o.len() < l.stops.len() { o.len() } else { l.stops.len() };
+    if n == 0 {
+        return;
+    }
+    let rep = l.kind == 4 || l.kind == 5;
+    let first = o[0];
+    let last = o[n - 1];
+    let period = sb(last, first);
+    if rep && period > 0 {
+        // copies from the one that covers 0 to the one past 1
+        let back = mn((first / period).saturating_add(1), 65536);
+        let p = mn(period, 1 << 24);
+        let lim = mn(back.saturating_add(65536 / period).saturating_add(2), 1 << 20);
+        let mut c: u64 = 0;
+        let mut count = 0;
+        while c < lim && count < 256 {
+            let base = im(mn(c.saturating_mul(p), 1 << 40) as i64, mn(back.saturating_mul(p), 1 << 40) as i64);
+            let mut i = 0;
+            while i < n && count < 256 {
+                let v = ip(base, mn(o[i], 1 << 40) as i64);
+                if v >= im(0, p as i64) && v <= ip(65536, p as i64) {
+                    let vv = if v < 0 { 0 } else if v > 65536 { 65536 } else { v as u64 };
+                    g.add_stop(vv, fade(l.stops[i].color, a));
+                    count += 1;
+                }
+                i += 1;
+            }
+            c += 1;
+        }
+    } else {
+        let mut i = 0;
+        while i < n {
+            g.add_stop(mn(o[i], 65536), fade(l.stops[i].color, a));
+            i += 1;
+        }
+    }
+}
+
+/// A colour with its alpha times `a` / 255.
+fn fade(c: u32, a: u32) -> u32 {
+    alpha_of(c, a) * 16777216 + c % 16777216
+}
+
+/// A gradient layer over box `area` (its positioning area), clipped to the rounded box `cb`
+/// (radii `cr`), on the visible part of `cb`.
+fn gradient(dl: &mut DisplayList, l: &BgLayer, area: R4, cb: R4, cr: Rad, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let t = vis(cb, cl, sw, sh);
+    if empty(t) || l.stops.len() == 0 {
+        return;
+    }
+    let w = rw(area);
+    let h = rh(area);
+    let cx = ip(rel(area.x0, t.x0), k256(w / 2));
+    let cy = ip(rel(area.y0, t.y0), k256(h / 2));
+    let mut c = canvas(t);
+    c.begin_path();
+    rr_path(&mut c, t, cb, cr);
+    c.clip(true);
+    if l.kind == 2 || l.kind == 4 {
+        // the angle (CSS Images 3 §3.1.1): to a corner, perpendicular to the other diagonal
+        let at = atan_h(h, w);
+        let ang = if l.angle == 100001 { at } else if l.angle == 100002 { 18000 - at } else if l.angle == 100003 { 18000 + at } else if l.angle == 100004 { 36000 - at } else { l.angle as u64 };
+        let (s, co) = sincos(ang);
+        // the line's length: |w sin| + |h cos|
+        let len = mn(w.saturating_mul(s.unsigned_abs()).saturating_add(h.saturating_mul(co.unsigned_abs())) / 65536, FAR);
+        let hx = ((len * 128) as i64).saturating_mul(s) / 65536;
+        let hy = ((len * 128) as i64).saturating_mul(co) / 65536;
+        let mut g = VStyle::linear(im(cx, hx), ip(cy, hy), ip(cx, hx), im(cy, hy));
+        add_stops(&mut g, l, len, 255);
+        c.set_fill(g);
+    } else {
+        // farthest-corner from the centre: a circle through the corner, or the ellipse of the
+        // box's proportions through it (radii √2 times the half sides)
+        let rx = if l.circle { (w / 2).saturating_mul(w / 2).saturating_add((h / 2).saturating_mul(h / 2)).isqrt() } else { (w / 2).saturating_mul(92682) / 65536 };
+        let ry = if l.circle { rx } else { (h / 2).saturating_mul(92682) / 65536 };
+        let rx = mn(mx(rx, 1), FAR);
+        let ry = mn(mx(ry, 1), FAR);
+        let q = if rx == 0 { 65536 } else { ry.saturating_mul(65536) / rx };
+        // the path first (it is placed as it is built), then the style under the ellipse's
+        // transform (the fill takes the transform current when it is done)
+        c.begin_path();
+        rect_path(&mut c, t, grow(t, 1));
+        c.translate(cx, cy);
+        c.scale(65536, mn(q, 1 << 30) as i64);
+        let mut g = VStyle::radial(0, 0, 0, rx * 256);
+        add_stops(&mut g, l, rx, 255);
+        c.set_fill(g);
+        c.fill(true);
+        emit_c(dl, t, &c, a, cl, sw, sh);
+        return;
+    }
+    c.begin_path();
+    rect_path(&mut c, t, grow(t, 1));
+    c.fill(true);
+    emit_c(dl, t, &c, a, cl, sw, sh);
+}
+
+// ---------------------------------------------------------------- background pictures
+
+/// A `Len` of a background size or position against `base` px.
+fn llen(l: Len, base: u64) -> u64 {
+    rlen(l, base)
+}
+
+/// A background picture layer: its size, position and repetition in the positioning area
+/// `area`, each copy a picture operation (kind 2) clipped to `cb` (square: corners are not
+/// rounded) and the clip window.
+fn image_layer(dl: &mut DisplayList, l: &BgLayer, pics: &[Picture], area: R4, cb: R4, a: u32, cl: Clip, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let id = l.img as usize;
+    if id >= pics.len() {
+        return;
+    }
+    let iw = pics[id].w as u64;
+    let ih = pics[id].h as u64;
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    let aw = rw(area);
+    let ah = rh(area);
+    // the size (CSS Backgrounds 3 §3.9)
+    let (w, h) = if l.size == 1 || l.size == 2 {
+        let sx = mdv(aw, 65536, iw);
+        let sy = mdv(ah, 65536, ih);
+        let s = if (l.size == 1) == (sx > sy) { sx } else { sy };
+        (mx(mdv(iw, s, 65536), 1), mx(mdv(ih, s, 65536), 1))
+    } else if l.size == 3 {
+        let wa = l.size_w.kind == 0;
+        let ha = l.size_h.kind == 0;
+        if wa && ha {
+            (iw, ih)
+        } else if wa {
+            let hh = mx(llen(l.size_h, ah), 1);
+            (mx(mdv(iw, hh, ih), 1), hh)
+        } else if ha {
+            let ww = mx(llen(l.size_w, aw), 1);
+            (ww, mx(mdv(ih, ww, iw), 1))
+        } else {
+            (mx(llen(l.size_w, aw), 1), mx(llen(l.size_h, ah), 1))
+        }
+    } else {
+        (iw, ih)
+    };
+    let w = mx(mn(w, FAR), 1);
+    let h = mx(mn(h, FAR), 1);
+    // the position: % of the room left over (which may be negative)
+    let px = if l.pos_x.kind == 2 {
+        let room = im(mn(aw, FAR) as i64, w as i64);
+        room.saturating_mul(l.pos_x.v as i64) / 100
+    } else {
+        mn(llen(l.pos_x, aw), FAR) as i64
+    };
+    let py = if l.pos_y.kind == 2 {
+        let room = im(mn(ah, FAR) as i64, h as i64);
+        room.saturating_mul(l.pos_y.v as i64) / 100
+    } else {
+        mn(llen(l.pos_y, ah), FAR) as i64
+    };
+    let x0 = off(area.x0, px);
+    let y0 = off(area.y0, py);
+    let win = meet(of_clip(cl), cb);
+    let wc = to_clip(win);
+    let v = vis(cb, cl, sw, sh);
+    if empty(v) {
+        return;
+    }
+    // the copies over the visible part of the clip box
+    let (sx, nx) = if l.rep_x {
+        let back = sb(x0, v.x0).saturating_add(w - 1) / w;
+        let fwd = sb(v.x0, x0) / w;
+        let start = sb(ad(x0, fwd.saturating_mul(w)), back.saturating_mul(w));
+        (start, sb(v.x1, start).saturating_add(w - 1) / w)
+    } else {
+        (x0, 1)
+    };
+    let (sy, ny) = if l.rep_y {
+        let back = sb(y0, v.y0).saturating_add(h - 1) / h;
+        let fwd = sb(v.y0, y0) / h;
+        let start = sb(ad(y0, fwd.saturating_mul(h)), back.saturating_mul(h));
+        (start, sb(v.y1, start).saturating_add(h - 1) / h)
+    } else {
+        (y0, 1)
+    };
+    let col = sat8(a as u64) * 16777216;
+    let mut j: u64 = 0;
+    while j < ny && j < 512 {
+        let mut i: u64 = 0;
+        while i < nx && i < 512 {
+            let x = ad(sx, i.saturating_mul(w));
+            let y = ad(sy, j.saturating_mul(h));
+            push_op(&mut dl.ops, 2, if x < BIG { x } else { BIG }, if y < BIG { y } else { BIG }, if w < BIG { w } else { BIG }, if h < BIG { h } else { BIG }, col, id, wc, sw, sh);
+            i += 1;
+        }
+        j += 1;
+    }
+}
+
+// ---------------------------------------------------------------- boxes
+
+fn box_of(b: &BoxPaint, sy: u64) -> R4 {
+    r4(ad(BIAS, b.x as u64), sb(ad(BIAS, b.y as u64), sy), b.w as u64, b.h as u64)
+}
+
+/// A block box with decoration `decos[k]` (none if `k` is out of range) at opacity `a`: its outer
+/// shadows, background colour, background layers (the last listed first), inset shadows,
+/// borders and outline.
+pub(crate) fn box_x(dl: &mut DisplayList, b: &BoxPaint, decos: &[Deco], k: usize, pics: &[Picture], a: u32, sy: u64, cl: Clip, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let bb = box_of(b, sy);
+    let bw = Bd { wt: b.bt as u64, wr: b.br as u64, wb: b.bb as u64, wl: b.bl as u64, st: 2, sr: 2, sb: 2, sl: 2, ct: b.bc, cr: b.bc, cb: b.bc, cl: b.bc };
+    if k >= decos.len() {
+        fill_a(dl, bb, b.bg, a, cl, sw, sh);
+        border(dl, bb, rad0(), bw, a, cl, sw, sh);
+        return;
+    }
+    let d = &decos[k];
+    let r = radii(d, rw(bb), rh(bb));
+    let bd = Bd { wt: b.bt as u64, wr: b.br as u64, wb: b.bb as u64, wl: b.bl as u64, st: d.bs_t, sr: d.bs_r, sb: d.bs_b, sl: d.bs_l, ct: d.bc_t, cr: d.bc_r, cb: d.bc_b, cl: d.bc_l };
+    let pb = inner(bb, bd.wt, bd.wr, bd.wb, bd.wl);
+    let prad = rad_in(r, bd.wt, bd.wr, bd.wb, bd.wl);
+    let p4 = (d.pad_t as u64, d.pad_r as u64, d.pad_b as u64, d.pad_l as u64);
+    let cbx = inner(pb, p4.0, p4.1, p4.2, p4.3);
+    let crad = rad_in(prad, p4.0, p4.1, p4.2, p4.3);
+    shadows(dl, d, false, bb, r, pb, prad, a, cl, sw, sh);
+    // the background colour, under the last layer's clip box (border box by default)
+    let bgc = if d.bg != 0 { d.bg } else { b.bg };
+    let nl = d.layers.len();
+    let last_clip = if nl > 0 && nl - 1 < d.layers.len() { d.layers[nl - 1].clip } else { 0 };
+    if last_clip == 1 {
+        rr_fill(dl, pb, prad, bgc, a, cl, sw, sh);
+    } else if last_clip == 2 {
+        rr_fill(dl, cbx, crad, bgc, a, cl, sw, sh);
+    } else {
+        rr_fill(dl, bb, r, bgc, a, cl, sw, sh);
+    }
+    let mut i = nl;
+    while i > 0 {
+        i -= 1;
+        if i < d.layers.len() {
+            let l = &d.layers[i];
+            let area = if l.origin == 0 { bb } else if l.origin == 2 { cbx } else { pb };
+            let (cb, cr) = if l.clip == 1 { (pb, prad) } else if l.clip == 2 { (cbx, crad) } else { (bb, r) };
+            if l.kind == 1 {
+                image_layer(dl, l, pics, area, cb, a, cl, sw, sh);
+            } else if l.kind >= 2 && l.kind <= 5 {
+                gradient(dl, l, area, cb, cr, a, cl, sw, sh);
+            }
+        }
+    }
+    shadows(dl, d, true, bb, r, pb, prad, a, cl, sw, sh);
+    border(dl, bb, r, bd, a, cl, sw, sh);
+    // the outline: outside the border box by its offset, following the corners
+    if d.ol_width > 0 && d.ol_style >= 2 && d.ol_color / 16777216 != 0 {
+        let ow = mn(d.ol_width as u64, FAR);
+        let ob = grow_s(bb, (d.ol_off as i64).saturating_add(ow as i64));
+        let orad = rad_s(r, (d.ol_off as i64).saturating_add(ow as i64));
+        let st = if d.ol_style == 10 { 2 } else { d.ol_style };
+        let od = Bd { wt: ow, wr: ow, wb: ow, wl: ow, st, sr: st, sb: st, sl: st, ct: d.ol_color, cr: d.ol_color, cb: d.ol_color, cl: d.ol_color };
+        border(dl, ob, orad, od, a, crate::paint::full(), sw, sh);
+    }
+}
+
+// ---------------------------------------------------------------- frags
+
+/// An image frag with decoration `decos[k]` (if any) at opacity `a`: object-fit and
+/// object-position place the picture in the frag's box (cut to it); rounded corners clip it.
+fn image_x(dl: &mut DisplayList, f: &Frag, pics: &[Picture], decos: &[Deco], k: usize, a: u32, sy: u64, cl: Clip, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    let id = f.img as usize;
+    let bx = r4(ad(BIAS, f.x as u64), sb(ad(BIAS, f.y as u64), sy), f.w as u64, f.h as u64);
+    if id >= pics.len() || pics[id].w == 0 || pics[id].h == 0 {
+        return;
+    }
+    let iw = pics[id].w as u64;
+    let ih = pics[id].h as u64;
+    let bw = rw(bx);
+    let bh = rh(bx);
+    let fit = if k < decos.len() { decos[k].fit } else { 0 };
+    // the picture's size in the box (CSS Images 3 §5.5)
+    let sx = mdv(bw, 65536, iw);
+    let sy2 = mdv(bh, 65536, ih);
+    let contain = if sx < sy2 { sx } else { sy2 };
+    let cover = if sx < sy2 { sy2 } else { sx };
+    let s = if fit == 1 { contain } else if fit == 2 { cover } else if fit == 3 { 65536 } else if fit == 4 { mn(contain, 65536) } else { 0 };
+    let (w, h) = if fit == 0 || fit > 4 { (bw, bh) } else { (mx(mdv(iw, s, 65536), 1), mx(mdv(ih, s, 65536), 1)) };
+    let w = mn(w, FAR);
+    let h = mn(h, FAR);
+    let (fx, fy) = if k < decos.len() { (decos[k].fit_x, decos[k].fit_y) } else { (Len { kind: 2, v: 50 }, Len { kind: 2, v: 50 }) };
+    let px = if fx.kind == 2 { im(mn(bw, FAR) as i64, w as i64).saturating_mul(fx.v as i64) / 100 } else { mn(rlen(fx, bw), FAR) as i64 };
+    let py = if fy.kind == 2 { im(mn(bh, FAR) as i64, h as i64).saturating_mul(fy.v as i64) / 100 } else { mn(rlen(fy, bh), FAR) as i64 };
+    let dr = R4 { x0: off(bx.x0, px), y0: off(bx.y0, py), x1: ad(off(bx.x0, px), w), y1: ad(off(bx.y0, py), h) };
+    let r = if k < decos.len() { radii(&decos[k], bw, bh) } else { rad0() };
+    let wc = to_clip(meet(of_clip(cl), bx));
+    if !is_round(r) {
+        let x = dr.x0;
+        let y = dr.y0;
+        push_op(&mut dl.ops, 2, if x < BIG { x } else { BIG }, if y < BIG { y } else { BIG }, if w < BIG { w } else { BIG }, if h < BIG { h } else { BIG }, sat8(a as u64) * 16777216, id, wc, sw, sh);
+        return;
+    }
+    // rounded: the picture drawn through vector into a tile, under the rounded box
+    let t = vis(meet(bx, dr), cl, sw, sh);
+    if empty(t) {
+        return;
+    }
+    let p = &pics[id];
+    let pw = mn(iw, SIDE) as usize;
+    let ph = mn(ih, SIDE) as usize;
+    let mut src = Canvas::new(pw, ph);
+    let mut bytes: Vec<u8> = Vec::new();
+    let np = p.px.len();
+    let mut q: usize = 0;
+    while q < np && q < p.px.len() {
+        let v = p.px[q];
+        bytes.push((v / 65536 % 256) as u8);
+        bytes.push((v / 256 % 256) as u8);
+        bytes.push((v % 256) as u8);
+        bytes.push((v / 16777216 % 256) as u8);
+        q += 1;
+    }
+    src.put_image_data(bytes.as_slice(), 0, 0, pw, ph);
+    let mut c = canvas(t);
+    c.begin_path();
+    rr_path(&mut c, t, bx, r);
+    c.clip(true);
+    c.draw_image(&src.pm, rel(dr.x0, t.x0), rel(dr.y0, t.y0), k256(w), k256(h));
+    emit_c(dl, t, &c, a, cl, sw, sh);
+}
+
+/// A word, image or marker with decoration `decos[k]` (an image's), at opacity `a`, in a block
+/// whose text overflows with an ellipsis at `ell` (biased; 0 none).
+pub(crate) fn frag_x<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, pics: &[Picture], decos: &[Deco], k: usize, a: u32, ell: u64, sy: u64, cl: Clip, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
+{
+    if f.kind == 3 && f.color >> 24 != 0 && (f.img as usize) < pics.len() {
+        image_x(dl, f, pics, decos, k, a, sy, cl, sw, sh);
+        return;
+    }
+    let x0 = BIAS + f.x as u64;
+    let x1 = x0 + f.w as u64;
+    if f.kind == 2 && ell != 0 && x1 > ell && x0 < ell && f.color >> 24 != 0 {
+        // text-overflow: ellipsis: the word cut where the ellipsis (U+2026) goes, then it
+        let mut dots: Vec<u8> = Vec::new();
+        dots.push(226);
+        dots.push(128);
+        dots.push(166);
+        let ew = fonts.width(f.key, f.px, dots.as_slice()) as u64;
+        let cut = mx(sb(ell, ew), x0);
+        let mut c2 = cl;
+        if cut < c2.x1 {
+            c2.x1 = cut;
+        }
+        frag_ops(dl, f, text, fonts, pics.len(), a, sy, c2, sw, sh);
+        let gs = fonts.glyphs(f.key, f.px, dots.as_slice());
+        let gx = mn(sb(cut, BIAS), 4294967295);
+        glyph_ops(dl, gs, gx, f.y as u64 + f.base as u64, f.color, 0, a, sy, cl, sw, sh);
+        return;
+    }
+    frag_ops(dl, f, text, fonts, pics.len(), a, sy, cl, sw, sh);
+}
+
+// ---------------------------------------------------------------- entry points
+
+/// Wave 70: the page's display list as `display_list` makes it, with item `i` decorated by
+/// `decos[dix[i] - 1]` (`dix[i]` 0 or out of range: undecorated), the pictures `pics` the
+/// caller's table. Every operation lies inside the viewport (`inside`); with `dix` empty it is
+/// `display_list`'s.
+pub fn display_list_x<F: Fonts>(l: &Layout, fonts: &F, pics: &[Picture], sy: u32, sw: usize, sh: usize, dix: &[u32], decos: &[Deco]) -> DisplayList
+    ensures inside { specs.AllIn sw sh result.ops }
+{
+    dl_x(l, fonts, pics.len(), pics, sy, sw, sh, dix, decos)
+}
+
+/// Wave 70: paints the page as `paint` does, with the decorations (`display_list_x`), by
+/// `paint_list_x` (`specs.paint_all3`).
+pub fn paint_x<F: Fonts>(l: &Layout, fonts: &F, pics: &[Picture], sy: u32, bg: u32, dix: &[u32], decos: &[Deco], s: &mut Surface)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+{
+    let w = s.width;
+    let h = s.height;
+    s.fill_rect(0, 0, w, h, bg & 0xffffff);
+    let dl = display_list_x(l, fonts, pics, sy, w, h, dix, decos);
+    paint_list_x(&dl, pics, s);
+}

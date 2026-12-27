@@ -1,0 +1,660 @@
+//! Wave 70: what boxes paints beyond a box's background colour and solid borders (`boxes::Deco`,
+//! README "Decorations"), read from each element's computed style: rounded corners, border
+//! styles and colours per side, box shadows, background layers (gradients and pictures),
+//! outlines, opacity, object-fit and text-overflow. Not specified: layout never reads it, and
+//! the painter's theorems (`inside`, `pixels`) hold whatever it holds.
+
+use crate::*;
+use crate::items::{attrs_at, el_frame, frame0, kins, opa, rpx, tag_at};
+use crate::text::*;
+use css::{BoxStyle, Sheet};
+use dom::Dom;
+use boxes::{BgLayer, Deco, GStop, Item, Len, Shadow};
+
+/// The box style properties kept as text (css's `computed_text3` numbers).
+const P_SHADOW: u8 = 135;
+const P_BACKGROUND: u8 = 136;
+const P_BG_IMAGE: u8 = 137;
+
+/// Whether the name text `t` (spaces around it ignored, letters in any case) is `want`.
+fn name_is(t: &[u8], want: &[u8]) -> bool {
+    let mut a = 0;
+    while a < t.len() && (t[a] == 32 || t[a] == 9 || t[a] == 10 || t[a] == 13) {
+        a += 1;
+    }
+    let mut e = t.len();
+    while e > a && (t[e - 1] == 32 || t[e - 1] == 9 || t[e - 1] == 10 || t[e - 1] == 13) {
+        e -= 1;
+    }
+    if e - a != want.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < want.len() && a + i < e {
+        let c = t[a + i];
+        let c = if c >= 65 && c <= 90 { c + 32 } else { c };
+        if c != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The value text of the winning declaration named `name` among the sheets' rules matching the
+/// element and its inline declarations (`decls`, `its`), kept as written. css's
+/// `computed_text3` gives a box-shadow or background value only when it is one word (a value of
+/// several words is not read as text there); this is the fallback for the others, by the
+/// cascade's order: `!important` first, then inline, then specificity, then the later one.
+fn text_fallback(sh: &[Sheet], path: &[css::El], ks: &[css::Kin], decls: &[css::Decl], its: &[Vec<u8>], name: &[u8]) -> Vec<u8> {
+    let mut best: u64 = 0;
+    let mut have = false;
+    let mut out: Vec<u8> = Vec::new();
+    for s in sh {
+        for r in s.rules.as_slice() {
+            let mut cand = false;
+            for d in r.decls.as_slice() {
+                let v = d.value as usize;
+                if d.kind == 4 && v < r.texts.len() && r.texts.len() - v > 1 && name_is(r.texts[v].as_slice(), name) {
+                    cand = true;
+                }
+            }
+            if !cand {
+                continue;
+            }
+            let mut sp: Option<u32> = None;
+            for sel in r.selectors.as_slice() {
+                if css::matches_k(sel, path, ks) {
+                    let x = css::specificity(sel);
+                    sp = match sp {
+                        None => Some(x),
+                        Some(y) => Some(if x > y { x } else { y }),
+                    };
+                }
+            }
+            match sp {
+                None => {}
+                Some(x) => {
+                    for d in r.decls.as_slice() {
+                        let v = d.value as usize;
+                        if d.kind == 4 && v < r.texts.len() && r.texts.len() - v > 1 && name_is(r.texts[v].as_slice(), name) {
+                            let key = (if d.important { 8589934592 } else { 0 }) + x as u64;
+                            if !have || key >= best {
+                                best = key;
+                                have = true;
+                                out = r.texts[v + 1].clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for d in decls {
+        let v = d.value as usize;
+        if d.kind == 4 && v < its.len() && its.len() - v > 1 && name_is(its[v].as_slice(), name) {
+            let key = (if d.important { 8589934592 } else { 0 }) + 4294967296;
+            if !have || key >= best {
+                best = key;
+                have = true;
+                out = its[v + 1].clone();
+            }
+        }
+    }
+    out
+}
+
+/// `computed_text3`'s text, or the fallback's when it gives none.
+fn text_of(sh: &[Sheet], path: &[css::El], ks: &[css::Kin], decls: &[css::Decl], its: &[Vec<u8>], env: &[css::Var], p: u8, name: &[u8]) -> Vec<u8> {
+    let none: Vec<u8> = Vec::new();
+    let t = css::computed_text3(sh, path, ks, its, decls, env, p, none.as_slice());
+    if t.len() > 0 { t } else { text_fallback(sh, path, ks, decls, its, name) }
+}
+
+/// A css length as boxes holds a radius (px or whole percent; negative or other kinds 0).
+fn rlen(l: &css::Len) -> Len {
+    if l.neg {
+        Len { kind: 0, v: 0 }
+    } else if l.kind == 1 {
+        Len { kind: 1, v: rpx(l.v) }
+    } else if l.kind == 2 {
+        Len { kind: 2, v: rpx(l.v) }
+    } else {
+        Len { kind: 0, v: 0 }
+    }
+}
+
+/// A css length in signed whole pixels (px only; others 0), cut to ±2^30.
+fn spx(l: &css::Len) -> i32 {
+    let v = if l.kind == 1 { rpx(l.v) } else { 0 };
+    let v = if v < 1073741824 { v as i32 } else { 1073741824 };
+    if l.neg { 0 - v } else { v }
+}
+
+/// A packed length (shadow offsets, stop positions) computed for the element.
+fn packed(v: u32, b: &BoxStyle) -> css::Len {
+    css::len_px(v, b.font_size, b.root_size, b.vw, b.vh)
+}
+
+fn colour(kind: u8, c: u32, b: &BoxStyle) -> u32 {
+    if kind == 0 {
+        c
+    } else if kind == 3 {
+        b.base.color
+    } else {
+        0
+    }
+}
+
+/// A word as a length: a number then `px` (or nothing, for 0) or `%`.
+fn word_len(w: &[u8]) -> Option<Len> {
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    let mut digits = false;
+    while i < w.len() && w[i] >= 48 && w[i] <= 57 {
+        n = n.saturating_mul(10).saturating_add((w[i] - 48) as u64);
+        digits = true;
+        i += 1;
+    }
+    // a fraction is dropped
+    if i < w.len() && w[i] == 46 {
+        i += 1;
+        while i < w.len() && w[i] >= 48 && w[i] <= 57 {
+            i += 1;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    let v = if n < 1000000 { n as u32 } else { 1000000 };
+    let rest = &w[i..];
+    if same(rest, b"px") || (rest.len() == 0 && v == 0) {
+        Some(Len { kind: 1, v })
+    } else if same(rest, b"%") {
+        Some(Len { kind: 2, v })
+    } else {
+        None
+    }
+}
+
+fn pct(v: u32) -> Len {
+    Len { kind: 2, v }
+}
+
+/// A layer's position and size words (`Layer::rest`): `left`, `center`, `right`, `top`,
+/// `bottom` and lengths, then `/` and `cover`, `contain` or one or two lengths (`auto`).
+fn place(l: &mut BgLayer, rest: &[Vec<u8>]) {
+    let mut xs: Vec<Len> = Vec::new();
+    let mut hx = false;
+    let mut hy = false;
+    let mut size = false;
+    let mut sz: Vec<Len> = Vec::new();
+    for w in rest {
+        let w = w.as_slice();
+        if same(w, b"/") {
+            size = true;
+        } else if size {
+            if same(w, b"cover") {
+                l.size = 1;
+            } else if same(w, b"contain") {
+                l.size = 2;
+            } else if same(w, b"auto") {
+                sz.push(Len { kind: 0, v: 0 });
+            } else {
+                match word_len(w) {
+                    Some(x) => sz.push(x),
+                    None => {}
+                }
+            }
+        } else if same(w, b"left") {
+            l.pos_x = pct(0);
+            hx = true;
+        } else if same(w, b"right") {
+            l.pos_x = pct(100);
+            hx = true;
+        } else if same(w, b"top") {
+            l.pos_y = pct(0);
+            hy = true;
+        } else if same(w, b"bottom") {
+            l.pos_y = pct(100);
+            hy = true;
+        } else if same(w, b"center") {
+            xs.push(pct(50));
+        } else if same(w, b"cover") {
+            l.size = 1;
+        } else if same(w, b"contain") {
+            l.size = 2;
+        } else {
+            match word_len(w) {
+                Some(x) => xs.push(x),
+                None => {}
+            }
+        }
+    }
+    // the unnamed values: x then y (one alone is x, y centred)
+    let mut j = 0;
+    while j < xs.len() {
+        if !hx {
+            l.pos_x = xs[j];
+            hx = true;
+        } else if !hy {
+            l.pos_y = xs[j];
+            hy = true;
+        }
+        j += 1;
+    }
+    if hx && !hy && xs.len() > 0 {
+        l.pos_y = pct(50);
+    }
+    if hy && !hx {
+        l.pos_x = pct(50);
+    }
+    if l.size == 0 && sz.len() > 0 {
+        l.size = 3;
+        l.size_w = sz[0];
+        l.size_h = if sz.len() > 1 { sz[1] } else { Len { kind: 0, v: 0 } };
+    }
+}
+
+/// The address in a `url(...)` word: what is between the parentheses, spaces and one pair of
+/// quotes around it dropped (another word: itself).
+fn url_body(w: &[u8]) -> Vec<u8> {
+    if w.len() < 5 || w[0] != 117 || w[1] != 114 || w[2] != 108 || w[3] != 40 || w[w.len() - 1] != 41 {
+        return copy(w);
+    }
+    let mut a = 4;
+    let mut e = w.len() - 1;
+    while a < e && w[a] == 32 {
+        a += 1;
+    }
+    while e > a && w[e - 1] == 32 {
+        e -= 1;
+    }
+    if e - a >= 2 && (w[a] == 34 || w[a] == 39) && w[e - 1] == w[a] {
+        a += 1;
+        e -= 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = a;
+    while i < e {
+        out.push(w[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The index in the picture table of a background picture's url: the caller's `npics` pictures
+/// first, then the urls in order of first use.
+fn url_id(urls: &mut Vec<Vec<u8>>, w: &[u8], npics: usize) -> u32 {
+    let ub = url_body(w);
+    let u = ub.as_slice();
+    let mut i = 0;
+    while i < urls.len() {
+        if same(urls[i].as_slice(), u) {
+            break;
+        }
+        i += 1;
+    }
+    if i == urls.len() {
+        urls.push(copy(u));
+    }
+    let id = npics.saturating_add(i);
+    if id < 4294967295 { id as u32 } else { 4294967295 }
+}
+
+/// Does `t` contain `w`?
+fn has_word(t: &[u8], w: &[u8]) -> bool {
+    if w.len() == 0 || w.len() > t.len() {
+        return w.len() == 0;
+    }
+    let lim = t.len() - w.len();
+    let mut i: usize = 0;
+    while i <= lim {
+        if same(&t[i..i + w.len()], w) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The background layers of a value text (`background` or `background-image`).
+fn layers(text: &[u8], b: &BoxStyle, urls: &mut Vec<Vec<u8>>, npics: usize) -> Vec<BgLayer> {
+    let mut out: Vec<BgLayer> = Vec::new();
+    let ls = match css::bg_layers(text) {
+        Some(v) => v,
+        None => return out,
+    };
+    let circle = has_word(text, b"circle");
+    for l in ls.as_slice() {
+        if l.kind == 0 || l.kind > 5 {
+            continue;
+        }
+        let mut st: Vec<GStop> = Vec::new();
+        for s in l.stops.as_slice() {
+            let c = colour(s.ck, s.col, b);
+            if s.hp {
+                let p = packed(s.pos, b);
+                if p.kind == 2 {
+                    st.push(GStop { color: c, pos: if p.neg { 0 } else { p.v }, has: true, px: false });
+                } else {
+                    st.push(GStop { color: c, pos: if p.neg { 0 } else { rpx(p.v) }, has: true, px: true });
+                }
+            } else {
+                st.push(GStop { color: c, pos: 0, has: false, px: false });
+            }
+        }
+        let rep = l.repeat;
+        let mut g = BgLayer {
+            kind: l.kind,
+            img: if l.kind == 1 { url_id(urls, l.url.as_slice(), npics) } else { 0 },
+            angle: l.dir,
+            circle,
+            stops: st,
+            rep_x: rep == 0 || rep == 1 || rep == 4 || rep == 5,
+            rep_y: rep == 0 || rep == 2 || rep == 4 || rep == 5,
+            pos_x: pct(0),
+            pos_y: pct(0),
+            size: 0,
+            size_w: Len { kind: 0, v: 0 },
+            size_h: Len { kind: 0, v: 0 },
+            origin: if l.origin < 3 { l.origin } else { 1 },
+            clip: if l.clip < 3 { l.clip } else { 0 },
+        };
+        place(&mut g, l.rest.as_slice());
+        out.push(g);
+    }
+    out
+}
+
+/// The shadows of a box-shadow value text.
+fn shadow_list(text: &[u8], b: &BoxStyle) -> Vec<Shadow> {
+    let mut out: Vec<Shadow> = Vec::new();
+    let ss = match css::shadows(text) {
+        Some(v) => v,
+        None => return out,
+    };
+    for s in ss.as_slice() {
+        let blur = packed(s.blur, b);
+        out.push(Shadow {
+            x: spx(&packed(s.x, b)),
+            y: spx(&packed(s.y, b)),
+            blur: if blur.neg || blur.kind != 1 { 0 } else { rpx(blur.v) },
+            spread: spx(&packed(s.spread, b)),
+            color: colour(s.colour_kind, s.colour, b),
+            inset: s.inset,
+        });
+    }
+    out
+}
+
+/// A number at `t[i..]` (digits and a fraction) times 1000, where it ends, and whether it has
+/// digits; a `%` after it is skipped and reported.
+fn num_at(t: &[u8], i: usize) -> (u64, usize, bool, bool) {
+    let mut j = i;
+    let mut v: u64 = 0;
+    let mut seen = false;
+    while j < t.len() && t[j] >= 48 && t[j] <= 57 {
+        v = v.saturating_mul(10).saturating_add((t[j] - 48) as u64);
+        seen = true;
+        j += 1;
+    }
+    v = v.saturating_mul(1000);
+    if j < t.len() && t[j] == 46 {
+        j += 1;
+        let mut scale: u64 = 100;
+        while j < t.len() && t[j] >= 48 && t[j] <= 57 {
+            v = v.saturating_add(((t[j] - 48) as u64).saturating_mul(scale));
+            scale = scale / 10;
+            seen = true;
+            j += 1;
+        }
+    }
+    let pc = j < t.len() && t[j] == 37;
+    (v, if pc { j + 1 } else { j }, seen, pc)
+}
+
+/// The colour `rgb(…)` or `rgba(…)` written at `t[i..]` with its own alpha (css composites a
+/// translucent colour over the page's colour; boxes draws it with its alpha): 0xAARRGGBB.
+fn rgba_at(t: &[u8], i: usize) -> Option<u32> {
+    let mut j = i;
+    while j < t.len() && t[j] != 40 {
+        j += 1;
+    }
+    let mut n: u32 = 0;
+    let mut ch: [u32; 4] = [0, 0, 0, 255];
+    let mut fuel = t.len();
+    while j < t.len() && t[j] != 41 && n < 4 && fuel > 0 {
+        if t[j] >= 48 && t[j] <= 57 || t[j] == 46 {
+            let (v, e, seen, pc) = num_at(t, j);
+            if !seen {
+                return None;
+            }
+            // channels 0..255 (or %), alpha 0..1 (or %), all as 0..255
+            let x = if n == 3 || pc { v.saturating_mul(255) / (if pc { 100000 } else { 1000 }) } else { v / 1000 };
+            let x = if x < 255 { x as u32 } else { 255 };
+            if n == 0 {
+                ch[0] = x;
+            } else if n == 1 {
+                ch[1] = x;
+            } else if n == 2 {
+                ch[2] = x;
+            } else {
+                ch[3] = x;
+            }
+            n += 1;
+            j = if e > j { e } else { j.saturating_add(1) };
+        } else {
+            j += 1;
+        }
+        fuel -= 1;
+    }
+    if n < 3 {
+        return None;
+    }
+    let r = if ch[0] < 255 { ch[0] } else { 255 };
+    let g = if ch[1] < 255 { ch[1] } else { 255 };
+    let b = if ch[2] < 255 { ch[2] } else { 255 };
+    let a = if ch[3] < 255 { ch[3] } else { 255 };
+    Some(a * 16777216 + r * 65536 + g * 256 + b)
+}
+
+/// The colours `rgb(…)`/`rgba(…)` of a value text's comma-separated parts, in order (part k's,
+/// if it writes one so; else 0).
+fn part_rgba(t: &[u8]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut cur: u32 = 0;
+    let mut depth: u32 = 0;
+    let mut i = 0;
+    while i < t.len() {
+        let c = t[i];
+        if c == 40 {
+            depth = depth.saturating_add(1);
+        } else if c == 41 {
+            depth = depth.saturating_sub(1);
+        } else if c == 44 && depth == 0 {
+            out.push(cur);
+            cur = 0;
+        } else if c == 114 && depth == 0 && t.len() - i > 3 && t[i + 1] == 103 && t[i + 2] == 98 && cur == 0 {
+            match rgba_at(t, i) {
+                Some(v) => cur = v,
+                None => {}
+            }
+        }
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+/// A side's style as boxes takes it (css's codes).
+fn sty(s: u32) -> u8 {
+    if s < 10 { s as u8 } else { 0 }
+}
+
+fn alpha_mid(c: u32) -> bool {
+    let a = c / 16777216;
+    a != 0 && a != 255
+}
+
+/// Element `n`'s decoration under frame `fr` (`img`: an image's), if it has one boxes' plain
+/// painter would not draw.
+fn deco_of(sh: &[Sheet], dom: &Dom, n: usize, fr: &Frame, img: bool, urls: &mut Vec<Vec<u8>>, npics: usize) -> Option<Deco> {
+    let b = &fr.b;
+    let dc = &fr.deco;
+    let p = dom.path(n);
+    let ks = kins(dom, n);
+    let st = attr_or(b"style", attrs_at(dom, n));
+    let (d, its) = css::parse_inline_b3(st.as_slice());
+    let none: Vec<u8> = Vec::new();
+    let tsh = text_of(sh, p.as_slice(), ks.as_slice(), d.as_slice(), its.as_slice(), fr.env.as_slice(), P_SHADOW, b"box-shadow");
+    let timg = text_of(sh, p.as_slice(), ks.as_slice(), d.as_slice(), its.as_slice(), fr.env.as_slice(), P_BG_IMAGE, b"background-image");
+    let from_bg = timg.len() == 0;
+    let tbg = if timg.len() == 0 {
+        text_of(sh, p.as_slice(), ks.as_slice(), d.as_slice(), its.as_slice(), fr.env.as_slice(), P_BACKGROUND, b"background")
+    } else {
+        timg
+    };
+    let mut x = Deco::plain(b.colour_top);
+    x.r_tl_x = rlen(&b.radius_tl);
+    x.r_tr_x = rlen(&b.radius_tr);
+    x.r_br_x = rlen(&b.radius_br);
+    x.r_bl_x = rlen(&b.radius_bl);
+    x.r_tl_y = rlen(&dc.radius_v_tl);
+    x.r_tr_y = rlen(&dc.radius_v_tr);
+    x.r_br_y = rlen(&dc.radius_v_br);
+    x.r_bl_y = rlen(&dc.radius_v_bl);
+    x.bc_t = b.colour_top;
+    x.bc_r = b.colour_right;
+    x.bc_b = b.colour_bottom;
+    x.bc_l = b.colour_left;
+    x.bs_t = sty(b.style_top);
+    x.bs_r = sty(b.style_right);
+    x.bs_b = sty(b.style_bottom);
+    x.bs_l = sty(b.style_left);
+    x.pad_t = if b.padding_top.kind == 1 { rpx(b.padding_top.v) } else { 0 };
+    x.pad_r = if b.padding_right.kind == 1 { rpx(b.padding_right.v) } else { 0 };
+    x.pad_b = if b.padding_bottom.kind == 1 { rpx(b.padding_bottom.v) } else { 0 };
+    x.pad_l = if b.padding_left.kind == 1 { rpx(b.padding_left.v) } else { 0 };
+    x.shadows = shadow_list(tsh.as_slice(), b);
+    // a shadow written in rgba() keeps its alpha
+    let sa = part_rgba(tsh.as_slice());
+    let ns = x.shadows.len();
+    let mut si = 0;
+    while si < ns && si < x.shadows.len() && si < sa.len() {
+        if sa[si] != 0 {
+            x.shadows[si].color = sa[si];
+        }
+        si += 1;
+    }
+    // so does a background colour written in rgba() in `background`
+    if from_bg {
+        let ba = part_rgba(tbg.as_slice());
+        if ba.len() > 0 {
+            let c = ba[ba.len() - 1];
+            if c / 16777216 != 0 && c / 16777216 != 255 && x.layers.len() == 0 {
+                x.bg = c;
+            }
+        }
+    }
+    x.layers = layers(tbg.as_slice(), b, urls, npics);
+    x.ol_style = sty(dc.outline_style);
+    if dc.outline_style == 10 {
+        x.ol_style = 10;
+    }
+    x.ol_width = if dc.outline_style >= 2 { rpx(dc.outline_width) } else { 0 };
+    x.ol_color = dc.outline_color;
+    x.ol_off = spx(&dc.outline_offset);
+    x.opacity = opa(b.opacity);
+    x.fit = if dc.object_fit < 5 { dc.object_fit as u8 } else { 0 };
+    x.ellipsis = fr.ui.text_overflow == 1 && b.overflow != 0;
+    let round = x.r_tl_x.v > 0 || x.r_tr_x.v > 0 || x.r_br_x.v > 0 || x.r_bl_x.v > 0;
+    let fancy_border = (b.border_top > 0 && x.bs_t != 2) || (b.border_right > 0 && x.bs_r != 2) || (b.border_bottom > 0 && x.bs_b != 2) || (b.border_left > 0 && x.bs_l != 2);
+    let colours = (b.border_right > 0 && x.bc_r != x.bc_t) || (b.border_bottom > 0 && x.bc_b != x.bc_t) || (b.border_left > 0 && x.bc_l != x.bc_t);
+    let translucent = alpha_mid(x.bg) || alpha_mid(b.base.background) || alpha_mid(b.colour_top) || alpha_mid(b.colour_right) || alpha_mid(b.colour_bottom) || alpha_mid(b.colour_left);
+    let worth = round || fancy_border || colours || translucent || x.shadows.len() > 0 || x.layers.len() > 0
+        || (x.ol_width > 0 && x.ol_style >= 2) || x.opacity < 255 || (img && x.fit != 0) || x.ellipsis;
+    if worth { Some(x) } else { None }
+}
+
+/// The frame of element `n` whose parent's frame is not kept (images and form controls): its
+/// style under the frame of the nearest element around it the walk opened (`nf`).
+fn frame_up(sh: &[Sheet], dom: &Dom, w: &Walk, nf: &[usize], n: usize) -> Frame {
+    let mut fi: usize = 0;
+    let mut cur = dom.parent(n);
+    let mut fuel = dom.nodes.len();
+    while fuel > 0 {
+        match cur {
+            Some(p) => {
+                if p < nf.len() && nf[p] > 0 {
+                    fi = nf[p];
+                    break;
+                }
+                cur = dom.parent(p);
+            }
+            None => break,
+        }
+        fuel -= 1;
+    }
+    if fi < w.frames.len() {
+        el_frame(sh, dom, n, &w.frames[fi])
+    } else {
+        el_frame(sh, dom, n, &frame0())
+    }
+}
+
+/// The decorations of a walk's items (`Rendered::dix`, `decos`, `bg_urls`): item i is decorated
+/// by `decos[dix[i] - 1]` (`dix[i]` 0: not); background pictures are pictures `npics ..` of the
+/// table, for the urls `bg_urls` in order. An element the walk opened has its frame in
+/// `walk.frames` (in the order the walk opened them); an image's or form control's is made again
+/// under its parent's.
+pub(crate) fn decos(sh: &[Sheet], dom: &Dom, w: &Walk, npics: usize) -> (Vec<u32>, Vec<Deco>, Vec<Vec<u8>>) {
+    let mut dix: Vec<u32> = Vec::new();
+    let mut ds: Vec<Deco> = Vec::new();
+    let mut urls: Vec<Vec<u8>> = Vec::new();
+    let mut nf: Vec<usize> = Vec::new();
+    let mut z = 0;
+    while z < dom.nodes.len() {
+        nf.push(0);
+        z += 1;
+    }
+    let n = if w.items.len() < w.idx.len() { w.items.len() } else { w.idx.len() };
+    let mut fi: usize = 1;
+    let mut i = 0;
+    while i < n {
+        let nd = w.idx[i];
+        let t = tag_at(dom, nd);
+        let mut got: Option<Deco> = None;
+        match &w.items[i] {
+            Item::OpenX(_, _) => {
+                if same(t, b"img") || same(t, b"br") {
+                } else if is_ctl(t) {
+                    let fr = frame_up(sh, dom, w, nf.as_slice(), nd);
+                    got = deco_of(sh, dom, nd, &fr, false, &mut urls, npics);
+                } else {
+                    if nd < nf.len() {
+                        nf[nd] = fi;
+                    }
+                    if fi < w.frames.len() {
+                        got = deco_of(sh, dom, nd, &w.frames[fi], false, &mut urls, npics);
+                    }
+                    fi = fi.saturating_add(1);
+                }
+            }
+            Item::Img(_, _, _, _) => {
+                let fr = frame_up(sh, dom, w, nf.as_slice(), nd);
+                got = deco_of(sh, dom, nd, &fr, true, &mut urls, npics);
+            }
+            _ => {}
+        }
+        match got {
+            Some(d) => {
+                ds.push(d);
+                dix.push(if ds.len() < 4294967295 { ds.len() as u32 } else { 0 });
+            }
+            None => dix.push(0),
+        }
+        i += 1;
+    }
+    (dix, ds, urls)
+}

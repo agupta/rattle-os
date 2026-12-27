@@ -531,6 +531,53 @@ items' nested layouts in that order (it walks the scan, not the sorted list), an
 and selection follow the DOM in browsers too. `layout_full-text` and `words` (wave 63) cover flex
 containers, so render's `covered` holds on flex pages without premise.
 
+## Wave 70 (paint): what changed
+
+**calc() lengths** (item 1). `Len` gains kinds **16..27**: `16 + 4·op + 2·pn + xn` with `op` 0
+sum, 1 `min()`, 2 `max()`; `v = P·65536 + X`, P hundredths of a percent and X pixels (X < 65536);
+`pn`/`xn` make the percentage / pixel part negative. `specs/Width.antt`: `is_calc`, `c_pct`
+(P × base / 10000, rounded down, cut at top_px), `c_px`, `c_sum`/`c_min`/`c_max` (a negative
+result is 0), **`calc_px`**; `px_of`, `hlen` and `is_auto` read calc lengths (so every width,
+height, min/max, margin, padding, offset, gap and flex-basis that goes through them does). The
+old kinds (< 16) mean exactly what they meant (`lemmas/Calc.antt`). render maps css's math
+lengths onto these (`clen` in render).
+
+**The decorated painter** (item 2). New input types (all additive; old entry points unchanged):
+
+- `DisplayList` gains `pics: Vec<Picture>`: pictures the list made itself (rasterised
+  decorations). An `Op` of **kind 3** draws picture `m` of `dl.pics` exactly as kind 2 draws a
+  page picture (same placement, straight alpha), its colour's alpha byte an opacity.
+  `display_list` never makes kind 3 (it passes no decorations).
+- `Deco` (`Deco::plain(colour)` is a box with nothing extra): radii per corner (`r_tl_x` …
+  `r_bl_y`, `Len` px or %), border colours `bc_*` and styles `bs_*` per side (css's codes: 1
+  solid, 2 dotted, 3 dashed, 4 double, 6 groove, 7 ridge, 8 inset, 9 outset), padding (for the
+  padding/content box of `background-clip`/`origin` and pictures), `shadows: Vec<Shadow>`
+  (`x, y, blur, spread, color 0xAARRGGBB, inset`), `layers: Vec<BgLayer>` (kind 1 picture, 2
+  linear, 3 radial, 4/5 repeating; angle, `circle`, stops `GStop`, repeat x/y, position,
+  `size` 0 auto/1 cover/2 contain/3 lengths, origin, clip), outline (style, width, colour,
+  offset), `opacity` (0..255), `fit`/`fit_x`/`fit_y` (object-fit and position of an image),
+  `ellipsis` (text-overflow), `bg` (a background colour with its own alpha), and transform
+  fields `tf`, `ta`..`tf2`, `org_x`, `org_y` that nothing reads yet (item 3 not done).
+- `display_list_x(l, fonts, pics, sy, sw, sh, dix, decos)`: `dix[i]` is item i's decoration
+  index + 1 (0 none). Boxes with a decoration, or under an `opacity`, are drawn by
+  `src/deco.rt` `box_x`: outer shadows (blurred by three box passes), the background colour under
+  the last layer's clip box, the layers bottom-up (gradients rasterised by vector's `Canvas`
+  with its linear/radial shaders; pictures tiled as kind-2 ops with size/position/repeat and the
+  clip box), inset shadows, the border (each side its own clip polygon, from its outer corners
+  to the inner corners and the box's centre; dotted/dashed by dashed strokes, double, groove,
+  ridge, inset and outset shaded as Blink does), the outline. Rounded shapes are rasterised into
+  tiles cut to the clip window and the surface (strips along the edges, plain fills in the
+  middle), so large boxes cost little. Text and pictures under `opacity` get the alpha in their
+  op colours; an image with `object-fit` or rounded corners is rasterised (`image_x`);
+  `text-overflow: ellipsis` cuts the line's clip before an ellipsis glyph it draws (`frag_x`).
+- `paint_list_x(dl, pics, s)` paints kind 3 from `dl.pics`, the rest as `paint_list`; and
+  `paint_x(l, fonts, pics, sy, bg, dix, decos, s)` is `paint` with the decorations.
+
+What is not drawn: `transform` (css does not parse it), `background-attachment`, `round`/`space`
+repeats (as `repeat`), border images, `mix-blend-mode`, filters. Opacity is applied per item
+(an element's children each fade alone, so overlapping children show through each other; CSS
+fades the group).
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -652,6 +699,29 @@ Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's lev
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
 
+- Wave 70: **`display_list_x`'s `inside`** (`specs.AllIn sw sh result.ops`) for any layout,
+  font, pictures, `dix` and `decos`: every decoration op goes through `push_op` with the item's
+  clip (`emit`, `fill_a`, `image_layer`, carried by the loop records in `proofs/Invariants.antt`).
+  **`paint_list_x`'s `pixels`**: each pixel ≡ `specs.paint_all3 dl.masks pics dl.pics dl.ops`
+  of the old pixel (`specs/Paint.antt`: `op_px3` draws kind 3 from `dl.pics` by `pic_px`, else
+  `op_px`). `lemmas/Deco.antt` **`paint_all3-old`**: with no op of kind 3,
+  `paint_all3 ms ps qs os ≡ paint_all ms ps os` (so `paint_list`'s pixels and `paint_list_x`'s
+  agree on every list `display_list` makes). `lemmas/Calc.antt`: **`is_calc-old`**,
+  **`is_auto-old`**, **`px_of-old`**, **`hlen-old`** (kinds < 16 read as before wave 70) and
+  **`calc-sum`** (`kind 16, v = p·65536 + x, x < 65536 → px_of l base ≡ sat (sat (p·base/10000) + x)`).
+
+### The theorems' wording, wave 65 → wave 70
+
+| clause | wave 65 | wave 70 |
+|---|---|---|
+| `display_list`: `inside` | `specs.AllIn sw sh result.ops` | unchanged (now `dl_x` with no decorations) |
+| `paint_list`: `pixels` | `≡ specs.paint_all dl.masks pics dl.ops …` | unchanged |
+| `display_list_x`: `inside` | did not exist | `specs.AllIn sw sh result.ops` |
+| `paint_list_x`: `pixels` | did not exist | `≡ specs.paint_all3 dl.masks pics dl.pics dl.ops …` |
+| `paint_x`: `size` | did not exist | width and height unchanged |
+| `px_of`, `hlen`, `is_auto` (spec) | kinds 1, 2 | also calc kinds 16..27; same on kinds < 16 (`lemmas/Calc.antt`) |
+| `layout_full` and every other clause | as stated | unchanged in wording |
+
 ### The theorems' wording, wave 63 → wave 65
 
 | clause | wave 63 | wave 65 |
@@ -746,6 +816,12 @@ formatting context's root).
 
 ## What is only tested
 
+- Wave 70: what the decorations look like. Pages 33-37 of render's corpus (radius, gradients,
+  shadows, border styles, outline, pictures, opacity, object-fit, ellipsis) were compared with
+  headless Chrome side by side (contact sheet); `model/check.py` (60 random pages) still matches
+  the old painter pixel for pixel, `display_list` being unchanged. Which ops a decoration makes,
+  the blur, gradient colours, dash patterns, corner curves, and the alpha arithmetic are not
+  specified: only `inside` and the painter's `pixels` are proved.
 - Which operations the display list makes (glyph masks at the pen positions, decorations, marker
   squares, placeholders, the picture's placement): only that they are inside the surface is
   proved, and what painting them does to each pixel. `model/model.py` is a Python model of every
@@ -839,6 +915,12 @@ formatting context's root).
 
 ## What is not established or missing
 
+- Wave 70: **not done**: `transform` (item 3: css parses no transform; `Deco`'s transform
+  fields are unread), vertical `border-spacing` (one value for both directions, `bspace`) and
+  `caption-side: bottom` (captions always above): both change the table layout's spec and its
+  `placed`/`ordered` proofs, left for another wave. Opacity is per item, not per group. A
+  translucent border colour is opaque (css composites it over its page colour before boxes sees
+  it); background colours and shadows keep their alpha (render reads it from the value text).
 - **Floats: simplifications** (wave 53). A float ends the line being filled (CSS places a float
   met inside a line beside that line if it fits); a float's preferred width reads every word in
   the float's own font (nested inline font changes, `white-space`, letter/word-spacing of
@@ -908,6 +990,15 @@ formatting context's root).
 - The demo's I/O is only proved safe.
 
 ## Mutation checks
+
+Wave 70 (each built with `tools/rbuild build //boxes:boxes`, then reverted and the file touched):
+
+| mutation | theorem | how the build failed |
+|---|---|---|
+| P1: `emit` (code only) pushes its kind-3 op unclipped (`dl.ops.push(Op { … })` instead of `push_op`) | `display_list_x`: `inside` | `deco-emit`: goal `specs.AllIn sw sh dl.new.ops` not proved |
+| P2: `paint_op3` (code only) takes kind 3's picture from the page's pictures `ps`, not `qs` | `paint_list_x`: `pixels` | `paint-paint_op3`: the `pixels` clause (`≡ specs.op_px3 …`) not proved |
+| P3: `NoPics` (lemma) drops the "not kind 3" condition | `paint_all3-old` | `lemmas/Deco.antt`: expected `eqb o.kind 3 ≡ false`, found `⊤` |
+| P4: `c_pct` and `width.rt` (code and spec) divide by 1000, not 10000 | `calc-sum` | `lemmas/Calc.antt`: the types differ only in `10000` / `1000` |
 
 Wave 65 (each built with `tools/rbuild build //boxes:boxes`, then reverted and the file touched):
 

@@ -312,8 +312,12 @@ def ctl_text(n):
         if ty == "reset":
             return v or b"Reset"
         if ty == "password":
-            return "\u2022".encode() * len(v.decode())
-        return v or ph
+            return "\u2022".encode() * len(v.decode()) or "\u00a0".encode()
+        shown = v or ph
+        if not shown and ty not in ("button", "image"):
+            # Wave 70: an empty text field shows a no-break space (one line high)
+            return "\u00a0".encode()
+        return shown
     if n.tag == "select":
         opts = [k for k in preorder(n) if k.tag == "option"]
         sel = [k for k in opts if k.attr("selected") is not None]

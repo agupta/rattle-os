@@ -143,8 +143,27 @@ def key_of(bold, e):
 
 
 # ---------------------------------------------------------------- Width
+def is_calc(l):
+    return 16 <= l.kind < 28
+
+
+def calc_px(l, base):
+    """Wave 70: kind 16 + 4 op + 2 pn + xn, v = P * 65536 + X (specs.calc_px)."""
+    k = l.kind - 16
+    op, an, bn = k // 4, (k // 2) % 2 == 1, k % 2 == 1
+    a = sat(l.v // 65536 * base // 10000)
+    b = l.v % 65536
+    if op == 0:
+        r = (0 if bn else b - a) if an else ((a - b) if bn else a + b)
+    elif op == 1:
+        r = 0 if (an or bn) else min(a, b)
+    else:
+        r = (0 if bn else b) if an else (a if bn else max(a, b))
+    return sat(max(r, 0))
+
+
 def is_auto(l):
-    return not (l.kind == 1 or l.kind == 2)
+    return not (l.kind == 1 or l.kind == 2 or is_calc(l))
 
 
 def px_of(l, base):
@@ -152,6 +171,8 @@ def px_of(l, base):
         return l.v
     if l.kind == 2:
         return sat(l.v * base // 100)
+    if is_calc(l):
+        return calc_px(l, base)
     return 0
 
 
@@ -225,6 +246,8 @@ def hlen(l, hs, ch):
         return l.v
     if l.kind == 2 and hs:
         return sat(l.v * ch // 100)
+    if is_calc(l) and hs:
+        return calc_px(l, ch)
     return None
 
 

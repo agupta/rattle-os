@@ -4,17 +4,17 @@
 //! and pictures scaled by nearest neighbour, both with exact integer alpha blending.
 
 use crate::font::Fonts;
-use crate::{BoxPaint, DisplayList, Frag, GlyphMask, IBox, Layout, Op, Picture, Win};
+use crate::{BoxPaint, Deco, DisplayList, Frag, GlyphMask, IBox, Layout, Op, Picture, Win};
 use gfx::Surface;
 
 ghost { from native.List use get_elem?, get_or };
 
 /// Positions handed to `clip` are biased by `BIAS` (2^34), so that a rectangle may start left of
 /// or above the viewport.
-const BIAS: u64 = 17179869184;
+pub(crate) const BIAS: u64 = 17179869184;
 
 /// The largest biased coordinate or size `clip` takes (2^40).
-const BIG: u64 = 1099511627776;
+pub(crate) const BIG: u64 = 1099511627776;
 
 /// The rectangle `w` × `h` whose top-left corner is at `(bx - BIAS, by - BIAS)` of the viewport,
 /// cut to the `sw` × `sh` surface: where its visible part goes and how much was cut off at the
@@ -45,15 +45,15 @@ pub fn clip(bx: u64, by: u64, w: u64, h: u64, sw: usize, sh: usize) -> Option<Wi
 /// A clip window in biased coordinates (as `clip` takes them): from `(x0, y0)` to `(x1, y1)`.
 /// Wave 51: blocks with `overflow` other than visible clip their contents to their padding box.
 #[derive(Clone, Copy)]
-struct Clip {
-    x0: u64,
-    y0: u64,
-    x1: u64,
-    y1: u64,
+pub(crate) struct Clip {
+    pub x0: u64,
+    pub y0: u64,
+    pub x1: u64,
+    pub y1: u64,
 }
 
 /// No clipping (the whole biased plane `clip` takes).
-fn full() -> Clip {
+pub(crate) fn full() -> Clip {
     Clip { x0: 0, y0: 0, x1: BIG, y1: BIG }
 }
 
@@ -72,7 +72,7 @@ fn hi(a: u64, b: u64) -> u64
 /// Appends the operation for the part of a rectangle inside the clip window `cl` and the surface
 /// (`clip`), if any; `ox`, `oy` say how much of the rectangle was cut off at its left and top,
 /// `fw`, `fh` are its whole size.
-fn push_op(out: &mut Vec<Op>, kind: u8, bx: u64, by: u64, w: u64, h: u64, color: u32, m: usize, cl: Clip, sw: usize, sh: usize)
+pub(crate) fn push_op(out: &mut Vec<Op>, kind: u8, bx: u64, by: u64, w: u64, h: u64, color: u32, m: usize, cl: Clip, sw: usize, sh: usize)
     requires { (bx ≤ 1099511627776) × (by ≤ 1099511627776) × (w ≤ 1099511627776) × (h ≤ 1099511627776) }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
@@ -93,7 +93,7 @@ fn push_op(out: &mut Vec<Op>, kind: u8, bx: u64, by: u64, w: u64, h: u64, color:
 }
 
 /// The clip window inside block frag `f`'s padding box (cut by `cl`).
-fn pad_clip(f: &Frag, cl: Clip, sy: u64) -> Clip
+pub(crate) fn pad_clip(f: &Frag, cl: Clip, sy: u64) -> Clip
     requires { sy ≤ 4294967295 }
 {
     let x0 = BIAS + f.x as u64 + f.bl as u64;
@@ -105,15 +105,19 @@ fn pad_clip(f: &Frag, cl: Clip, sy: u64) -> Clip
     Clip { x0: hi(cl.x0, x0), y0: hi(cl.y0, y0), x1: lo(cl.x1, x1), y1: lo(cl.y1, y1) }
 }
 
-/// A clip window and the depth of the block that set it.
+/// A clip window and the depth of the block that set it; wave 70: the opacity of what is in the
+/// block (0..255, its own and the blocks' around it multiplied) and, for a block that clips with
+/// `text-overflow: ellipsis`, the right edge of its padding box (biased; 0 none).
 #[derive(Clone, Copy)]
 struct CEnt {
     d: u64,
     c: Clip,
+    a: u32,
+    ell: u64,
 }
 
 /// A block box's background and borders. A colour whose alpha byte is 0 is transparent.
-fn box_ops(out: &mut Vec<Op>, b: &BoxPaint, sy: u64, cl: Clip, sw: usize, sh: usize)
+pub(crate) fn box_ops(out: &mut Vec<Op>, b: &BoxPaint, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
@@ -151,15 +155,15 @@ fn shift(base: u64, v: i64) -> u64
 }
 
 /// The glyphs `gs` of a run whose left edge is at page `x` and baseline at page `base_y`, as mask
-/// operations in the colour `color` (opaque), their masks moved to the list; glyph k moved
-/// `k · ls` right (letter-spacing, cut at 2^32 - 1).
-fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, ls: u32, sy: u64, cl: Clip, sw: usize, sh: usize)
+/// operations in the colour `color` at opacity `a` (255 opaque; wave 70), their masks moved to
+/// the list; glyph k moved `k · ls` right (letter-spacing, cut at 2^32 - 1).
+pub(crate) fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, ls: u32, a: u32, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { (x ≤ 4294967295) × (base_y ≤ 8589934590) × (sy ≤ 4294967295) }
     requires { specs.AllIn sw sh dl.old.ops }
     ensures { specs.AllIn sw sh dl.new.ops }
 {
     let mut gs = gs;
-    let c = (color % 16777216) | 0xff000000;
+    let c = (color % 16777216) + (if a < 255 { a } else { 255 }) * 16777216;
     loop {
         let k = gs.len();
         match gs.pop() {
@@ -206,7 +210,7 @@ fn deco_ops(out: &mut Vec<Op>, f: &Frag, sy: u64, cl: Clip, sw: usize, sh: usize
 
 /// A word, image or list marker. An image whose id is not in `pics` is shown as a grey box with a
 /// darker edge; a marker as a square (a disc) or its number's last three digits and a dot.
-fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, npics: usize, sy: u64, cl: Clip, sw: usize, sh: usize)
+pub(crate) fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, npics: usize, a: u32, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh dl.old.ops }
     ensures { specs.AllIn sw sh dl.new.ops }
@@ -217,13 +221,13 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
     if f.kind == 2 {
         if visible && f.off <= text.len() && f.len <= text.len() - f.off {
             let gs = fonts.glyphs(f.key, f.px, &text[f.off..f.off + f.len]);
-            glyph_ops(dl, gs, x, y + f.base as u64, f.color, f.ls, sy, cl, sw, sh);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, f.ls, a, sy, cl, sw, sh);
             deco_ops(&mut dl.ops, f, sy, cl, sw, sh);
         }
     } else if f.kind == 3 {
         if !visible {
         } else if (f.img as usize) < npics {
-            push_op(&mut dl.ops, 2, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0xff000000, f.img as usize, cl, sw, sh);
+            push_op(&mut dl.ops, 2, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, (if a < 255 { a } else { 255 }) * 16777216, f.img as usize, cl, sw, sh);
         } else {
             push_op(&mut dl.ops, 0, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0x606060, 0, cl, sw, sh);
             if f.w > 2 && f.h > 2 {
@@ -248,7 +252,7 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
             t.push(48 + (f.num % 10) as u8);
             t.push(46);
             let gs = fonts.glyphs(f.key, f.px, t.as_slice());
-            glyph_ops(dl, gs, x, y + f.base as u64, f.color, 0, sy, cl, sw, sh);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, 0, a, sy, cl, sw, sh);
         }
     }
 }
@@ -371,20 +375,49 @@ fn line_ops(out: &mut Vec<Op>, ents: &[IEnt], ibs: &[IBox], lf: &Frag, sy: u64, 
 pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: usize, sh: usize) -> DisplayList
     ensures inside { specs.AllIn sw sh result.ops }
 {
+    dl_x(l, fonts, npics, &[], sy, sw, sh, &[], &[])
+}
+
+/// Wave 70: the decoration of item `src` (an index of `decos`; `decos.len()` if none).
+fn deco_ix(dix: &[u32], src: usize, n: usize) -> usize {
+    if src < dix.len() && dix[src] > 0 && ((dix[src] - 1) as usize) < n {
+        (dix[src] - 1) as usize
+    } else {
+        n
+    }
+}
+
+/// `a · o / 255`, both cut at 255.
+fn mul_a(a: u32, o: u32) -> u32 {
+    let x = if a < 255 { a } else { 255 };
+    let y = if o < 255 { o } else { 255 };
+    x * y / 255
+}
+
+/// The display list of `display_list`, and (wave 70) with item `i`'s decoration `decos[dix[i] -
+/// 1]` (`dix[i]` 0, or `dix` empty: none): what `display_list` paints when `dix` is empty.
+pub(crate) fn dl_x<F: Fonts>(l: &Layout, fonts: &F, npics: usize, ps: &[Picture], sy: u32, sw: usize, sh: usize, dix: &[u32], decos: &[Deco]) -> DisplayList
+    ensures inside { specs.AllIn sw sh result.ops }
+{
     let sy = sy as u64;
+    let nd = decos.len();
     let n = l.frags.len();
     // Each frag's clip window and each box's: from the blocks around it with overflow other than
     // visible, read from the last frag back (a block before what is in it).
     let mut fcl: Vec<Clip> = Vec::new();
+    let mut fa: Vec<CEnt> = Vec::new();
     let mut k = 0;
     while k < n {
         fcl.push(full());
+        fa.push(CEnt { d: 0, c: full(), a: 255, ell: 0 });
         k += 1;
     }
     let mut bcl: Vec<Clip> = Vec::new();
+    let mut ba: Vec<CEnt> = Vec::new();
     let mut q = 0;
     while q < l.boxes.len() {
         bcl.push(full());
+        ba.push(CEnt { d: nd as u64, c: full(), a: 255, ell: 0 });
         q += 1;
     }
     let mut stk: Vec<CEnt> = Vec::new();
@@ -397,20 +430,33 @@ pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: 
                 stk.pop();
             }
             let cur = if stk.len() > 0 { stk[stk.len() - 1].c } else { full() };
+            let ca = if stk.len() > 0 { stk[stk.len() - 1].a } else { 255 };
+            let ce = if stk.len() > 0 { stk[stk.len() - 1].ell } else { 0 };
             if j < fcl.len() {
                 fcl[j] = cur;
+            }
+            // what decorates the frag (a block's box or an image) and the opacity it is drawn with
+            let dk = if f.kind == 0 || f.kind == 3 { deco_ix(dix, f.src, nd) } else { nd };
+            let own = if dk < nd { decos[dk].opacity as u32 } else { 255 };
+            if j < fa.len() {
+                fa[j] = CEnt { d: dk as u64, c: cur, a: mul_a(ca, own), ell: ce };
             }
             if f.kind == 0 {
                 if f.slot < bcl.len() {
                     bcl[f.slot] = cur;
                 }
-                if f.ov != 0 {
-                    stk.push(CEnt { d: f.depth, c: pad_clip(&f, cur, if f.fix { 0 } else { sy }) });
+                if f.slot < ba.len() {
+                    ba[f.slot] = CEnt { d: dk as u64, c: cur, a: mul_a(ca, own), ell: 0 };
+                }
+                if f.ov != 0 || own < 255 {
+                    let c = if f.ov != 0 { pad_clip(&f, cur, if f.fix { 0 } else { sy }) } else { cur };
+                    let el = if f.ov != 0 && dk < nd && decos[dk].ellipsis { c.x1 } else { ce };
+                    stk.push(CEnt { d: f.depth, c, a: mul_a(ca, own), ell: el });
                 }
             }
         }
     }
-    let mut dl = DisplayList { ops: Vec::new(), masks: Vec::new() };
+    let mut dl = DisplayList { ops: Vec::new(), masks: Vec::new(), pics: Vec::new() };
     // Layer by layer (wave 53): the page's flow first, then what is in floats, a float inside a
     // float last; in each layer the boxes, then the inline elements' boxes, then the content.
     // Wave 56: positioned boxes are in layers from 128 up (by z-index); a fixed box (`fix`) is
@@ -437,7 +483,12 @@ pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: 
             if l.boxes[bi].layer as u32 == ly {
                 let cl = if bi < bcl.len() { bcl[bi] } else { full() };
                 let bsy = if l.boxes[bi].fix { 0 } else { sy };
-                box_ops(&mut dl.ops, &l.boxes[bi], bsy, cl, sw, sh);
+                let be = if bi < ba.len() { ba[bi] } else { CEnt { d: nd as u64, c: full(), a: 255, ell: 0 } };
+                if (be.d as usize) < nd || be.a < 255 {
+                    crate::deco::box_x(&mut dl, &l.boxes[bi], decos, be.d as usize, ps, be.a, bsy, cl, sw, sh);
+                } else {
+                    box_ops(&mut dl.ops, &l.boxes[bi], bsy, cl, sw, sh);
+                }
             }
             bi += 1;
         }
@@ -467,7 +518,12 @@ pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: 
             if l.frags[fi].layer as u32 == ly {
                 let cl = if fi < fcl.len() { fcl[fi] } else { full() };
                 let fsy = if l.frags[fi].fix { 0 } else { sy };
-                frag_ops(&mut dl, &l.frags[fi], l.text.as_slice(), fonts, npics, fsy, cl, sw, sh);
+                let fe = if fi < fa.len() { fa[fi] } else { CEnt { d: nd as u64, c: full(), a: 255, ell: 0 } };
+                if (fe.d as usize) < nd || fe.a < 255 || fe.ell != 0 {
+                    crate::deco::frag_x(&mut dl, &l.frags[fi], l.text.as_slice(), fonts, ps, decos, fe.d as usize, fe.a, fe.ell, fsy, cl, sw, sh);
+                } else {
+                    frag_ops(&mut dl, &l.frags[fi], l.text.as_slice(), fonts, npics, 255, fsy, cl, sw, sh);
+                }
             }
             fi += 1;
         }
@@ -597,7 +653,7 @@ fn scaled(v: u128, n: u32, d: usize) -> u128
 }
 
 /// A picture operation (`specs.pic_px`).
-fn blend_pic(s: &mut Surface, o: &Op, p: &Picture)
+pub(crate) fn blend_pic(s: &mut Surface, o: &Op, p: &Picture)
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
     ensures pixels {
         (px py : ℕ) → px < s.old.width → py < s.old.height →
@@ -623,7 +679,7 @@ fn blend_pic(s: &mut Surface, o: &Op, p: &Picture)
 }
 
 /// One operation (`specs.op_px`).
-fn paint_op(s: &mut Surface, o: &Op, ms: &[GlyphMask], ps: &[Picture])
+pub(crate) fn paint_op(s: &mut Surface, o: &Op, ms: &[GlyphMask], ps: &[Picture])
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
     ensures pixels {
         (px py : ℕ) → px < s.old.width → py < s.old.height →
@@ -667,4 +723,37 @@ pub fn paint<F: Fonts>(l: &Layout, fonts: &F, pics: &[Picture], sy: u32, bg: u32
     s.fill_rect(0, 0, w, h, bg & 0xffffff);
     let dl = display_list(l, fonts, pics.len(), sy, w, h);
     paint_list(&dl, pics, s);
+}
+
+/// Wave 70: one operation of a display list with pictures of its own (`specs.op_px3`): kind 3
+/// draws picture `m` of `qs` as kind 2 draws one of the caller's.
+fn paint_op3(s: &mut Surface, o: &Op, ms: &[GlyphMask], ps: &[Picture], qs: &[Picture])
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          specs.at s.new.width s.new.pixels px py ≡ specs.op_px3 ms.now ps.now qs.now px py (specs.at s.old.width s.old.pixels px py) o.now
+    }
+{
+    if o.kind == 3 {
+        if o.m < qs.len() {
+            blend_pic(s, o, &qs[o.m]);
+        }
+    } else {
+        paint_op(s, o, ms, ps);
+    }
+}
+
+/// Wave 70: does the operations in order, kind 3 drawing the display list's own pictures. Pixel
+/// `(px, py)` ends as `specs.paint_all3` says (`pixels`).
+pub fn paint_list_x(dl: &DisplayList, pics: &[Picture], s: &mut Surface)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          specs.at s.new.width s.new.pixels px py
+            ≡ specs.paint_all3 dl.now.masks pics.now dl.now.pics dl.now.ops px py (specs.at s.old.width s.old.pixels px py)
+    }
+{
+    for o in dl.ops.iter() {
+        paint_op3(s, o, dl.masks.as_slice(), pics, dl.pics.as_slice());
+    }
 }

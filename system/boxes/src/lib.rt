@@ -9,6 +9,7 @@
 #![total]
 
 mod compose;
+mod deco;
 mod flex;
 mod float;
 mod flow;
@@ -24,7 +25,8 @@ mod tests;
 pub use flow::{layout, layout_with};
 pub use compose::{layout_full, plain};
 pub use hit::{hit, hit_at, hit_frag};
-pub use paint::{clip, display_list, paint, paint_list, blend};
+pub use paint::{clip, display_list, paint, paint_list, paint_list_x, blend};
+pub use deco::{display_list_x, paint_x};
 pub use font::{ascent, descent, em, line_gap, scale_of, advance, text_width, console_width, Console, Fonts};
 pub use fontset::FontSet;
 
@@ -590,11 +592,169 @@ impl Picture {
     }
 }
 
-/// What to paint: operations in order, and the glyph masks they use.
+/// What to paint: operations in order, and the glyph masks they use. Wave 70: `pics`, the
+/// pictures the display list made itself (decorations rasterised through `vector`), which
+/// operations of kind 3 draw.
 #[derive(Drop)]
 pub struct DisplayList {
     pub ops: Vec<Op>,
     pub masks: Vec<GlyphMask>,
+    pub pics: Vec<Picture>,
+}
+
+/// Wave 70: a `box-shadow` (one of `Deco::shadows`): offsets `x`, `y`, `spread` (px, signed),
+/// blur radius (px), colour 0xAARRGGBB (its alpha kept: 255 opaque), `inset`.
+#[derive(Clone, Copy)]
+pub struct Shadow {
+    pub x: i32,
+    pub y: i32,
+    pub blur: u32,
+    pub spread: i32,
+    pub color: u32,
+    pub inset: bool,
+}
+
+/// Wave 70: a gradient colour stop: colour 0xAARRGGBB and position (`has`: given, in hundredths
+/// of a percent of the gradient line, or px if `px`; else spread evenly between its neighbours).
+#[derive(Clone, Copy)]
+pub struct GStop {
+    pub color: u32,
+    pub pos: u32,
+    pub has: bool,
+    pub px: bool,
+}
+
+/// Wave 70: a background layer (`Deco::layers`, the top one first, as CSS lists them). `kind` 1
+/// picture `img` of the caller's table, 2 linear gradient, 3 radial gradient, 4 and 5 their
+/// repeating forms. A linear gradient's direction `angle` is in hundredths of a degree (0 to top,
+/// 18000 to bottom), 100001 .. 100004 to the corner top right, bottom right, bottom left, top
+/// left; a radial one is a circle (`circle`) or an ellipse, farthest-corner, at its position.
+/// `rep_x`, `rep_y`: background-repeat; `pos_x`, `pos_y`: background-position (px or % of the
+/// room left, as CSS); `size`: 0 auto, 1 cover, 2 contain, 3 `size_w` × `size_h` (px or %, kind
+/// 0 auto); `origin` and `clip`: 0 border box, 1 padding box, 2 content box.
+#[derive(Clone, Drop)]
+pub struct BgLayer {
+    pub kind: u8,
+    pub img: u32,
+    pub angle: u32,
+    pub circle: bool,
+    pub stops: Vec<GStop>,
+    pub rep_x: bool,
+    pub rep_y: bool,
+    pub pos_x: Len,
+    pub pos_y: Len,
+    pub size: u8,
+    pub size_w: Len,
+    pub size_h: Len,
+    pub origin: u8,
+    pub clip: u8,
+}
+
+/// Wave 70: what an element paints beyond its box's background colour and solid borders (read by
+/// `paint_x`/`display_list_x` only; layout never reads it). Radii per corner, horizontal and
+/// vertical (`Len`: px, or % of the border box's width / height); border colours and styles per
+/// side (css's codes: 0 none, 1 hidden, 2 solid, 3 dotted, 4 dashed, 5 double, 6 groove, 7 ridge,
+/// 8 inset, 9 outset); padding (px); shadows and background layers; outline (style as borders,
+/// 10 auto; width px; colour; offset px); opacity 0..255; object-fit (0 fill, 1 contain, 2 cover,
+/// 3 none, 4 scale-down) and object-position (`fit_x`, `fit_y`: px or %); `ellipsis`
+/// (text-overflow on a clipped block); a 2D transform (`tf`: `ta`..`td` 16.16, `te`, `tf2` px ·
+/// 256, about `org_x`, `org_y`, px or % of the border box).
+#[derive(Clone, Drop)]
+pub struct Deco {
+    pub r_tl_x: Len,
+    pub r_tl_y: Len,
+    pub r_tr_x: Len,
+    pub r_tr_y: Len,
+    pub r_br_x: Len,
+    pub r_br_y: Len,
+    pub r_bl_x: Len,
+    pub r_bl_y: Len,
+    pub bc_t: u32,
+    pub bc_r: u32,
+    pub bc_b: u32,
+    pub bc_l: u32,
+    pub bs_t: u8,
+    pub bs_r: u8,
+    pub bs_b: u8,
+    pub bs_l: u8,
+    pub pad_t: u32,
+    pub pad_r: u32,
+    pub pad_b: u32,
+    pub pad_l: u32,
+    pub shadows: Vec<Shadow>,
+    pub layers: Vec<BgLayer>,
+    pub ol_style: u8,
+    pub ol_width: u32,
+    pub ol_color: u32,
+    pub ol_off: i32,
+    pub opacity: u8,
+    pub fit: u8,
+    pub fit_x: Len,
+    pub fit_y: Len,
+    pub ellipsis: bool,
+    pub tf: bool,
+    pub ta: i64,
+    pub tb: i64,
+    pub tc: i64,
+    pub td: i64,
+    pub te: i64,
+    pub tf2: i64,
+    pub org_x: Len,
+    pub org_y: Len,
+    /// The background colour with its own alpha (0xAARRGGBB), when the box's (`BoxPaint::bg`) lost
+    /// it; 0: the box's.
+    pub bg: u32,
+}
+
+impl Deco {
+    /// Nothing beyond the box's background and solid borders: square corners, the given border
+    /// colour on every side, solid styles where a border has a width, no shadow, layer, outline
+    /// or transform, opaque, object-fit fill at 50% 50%.
+    pub fn plain(bc: u32) -> Deco {
+        Deco {
+            r_tl_x: Len { kind: 0, v: 0 },
+            r_tl_y: Len { kind: 0, v: 0 },
+            r_tr_x: Len { kind: 0, v: 0 },
+            r_tr_y: Len { kind: 0, v: 0 },
+            r_br_x: Len { kind: 0, v: 0 },
+            r_br_y: Len { kind: 0, v: 0 },
+            r_bl_x: Len { kind: 0, v: 0 },
+            r_bl_y: Len { kind: 0, v: 0 },
+            bc_t: bc,
+            bc_r: bc,
+            bc_b: bc,
+            bc_l: bc,
+            bs_t: 2,
+            bs_r: 2,
+            bs_b: 2,
+            bs_l: 2,
+            pad_t: 0,
+            pad_r: 0,
+            pad_b: 0,
+            pad_l: 0,
+            shadows: Vec::new(),
+            layers: Vec::new(),
+            ol_style: 0,
+            ol_width: 0,
+            ol_color: 0,
+            ol_off: 0,
+            opacity: 255,
+            fit: 0,
+            fit_x: Len { kind: 2, v: 50 },
+            fit_y: Len { kind: 2, v: 50 },
+            ellipsis: false,
+            tf: false,
+            ta: 65536,
+            tb: 0,
+            tc: 0,
+            td: 65536,
+            te: 0,
+            tf2: 0,
+            org_x: Len { kind: 2, v: 50 },
+            org_y: Len { kind: 2, v: 50 },
+            bg: 0,
+        }
+    }
 }
 
 /// A laid-out page: the frags (post-order), the block boxes to paint (pre-order), the text the
