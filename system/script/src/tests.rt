@@ -45,7 +45,9 @@ fn rejects() {
     assert!(error(b"x = 9007199254740993") == 0);
     assert!(error(b"x = 1e400") == 0);
     assert!(error(b"x = .5e-3 + 0x1F + 0o17 + 0b101 + 5. + 1E+2") == 0);
-    assert!(error(b"x = 012") == E_NUMBER);
+    // (Wave 71) Legacy octal literals (sloppy code): 012 is 10, 019 and 08 decimal.
+    assert!(error(b"x = 012 + 019 + 08") == 0);
+    assert!(error(b"x = 012a") == E_NUMBER);
     // (Wave 49) Separators between digits only.
     assert!(parses(b"x = 1_000 + 0xf_f * 0; y = 1_0.5_0e1_0"));
     assert!(error(b"x = 0x_1") == E_NUMBER);
@@ -63,7 +65,8 @@ fn rejects() {
     assert!(error(b"a b") == E_SEMI);
     assert!(error(b"1 = 2") == E_TARGET);
     assert!(error(b"class A {}") == 0);
-    assert!(error(b"class A { x = 1 }") == E_UNSUPPORTED);
+    // (Wave 71) Class fields.
+    assert!(error(b"class A { x = 1; static y; #z = 2 }") == 0);
     assert!(error(b"class A { get x() { return 1; } }") == 0);
     assert!(error(b"class A { f() { return super.f(); } }") == E_UNSUPPORTED);
     assert!(error(b"if (x) class A {}") == E_UNSUPPORTED);
@@ -121,11 +124,15 @@ fn deep_nesting_is_an_error() {
 
 const NAMES: [&[u8]; 1] = [b"console.log"];
 
-/// Runs a script with generous budgets: its console output, and whether it threw.
+/// Runs a script with generous budgets: its console output, and whether it threw. (Wave 71) It
+/// runs with a garbage collection before every top-level statement and every microtask job
+/// (`run_collected` with `stress`), so the corpus checks that collecting changes nothing a
+/// script sees.
 #[partial]
 pub fn run_console(src: &[u8]) -> (Vec<u8>, bool) {
     let limits = Limits { steps: 10_000_000, heap: 1 << 24, depth: 2000 };
-    let (outcome, console) = run(limits, src, Console { out: Vec::new() }, &NAMES);
+    let (outcome, out, _) = run_collected(limits, src, true, false);
+    let console = Console { out };
     let uncaught = match outcome {
         Outcome::Finished => false,
         Outcome::Uncaught(_) => true,
@@ -704,4 +711,130 @@ fn cut_jobs_and_the_drain_after_a_throw() {
         _ => panic!("next"),
     }
     assert!(e.st.host.out.as_slice() == b"RangeError,start,start\njob\nnext\n");
+}
+
+/// (Wave 71) A collection empties what no root reaches and keeps what the embedder passes in
+/// `extra`: a closure made by a call (reachable from nothing else) still runs after one.
+#[test]
+#[partial]
+fn gc_keeps_extra_roots() {
+    let limits = Limits { steps: 1000000, heap: 1 << 22, depth: 200 };
+    let program = match parse(b"function make(k) { var o = { v: k }; return function () { return o.v + 1; }; }\nvar junk = [];\nfor (var i = 0; i < 500; i++) junk.push({ i: i });\njunk = null;") {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    let (mut engine, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
+    assert!(ok);
+    match engine.run_main() {
+        Outcome::Finished => {}
+        _ => assert!(false),
+    }
+    let make = match engine.global(b"make") {
+        Some(v) => v,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut args = Vec::new();
+    args.push(Value::VNum(float::from_i64(41).bits));
+    let f = match engine.call(make, args) {
+        (Outcome::Finished, v) => v,
+        _ => {
+            assert!(false);
+            return;
+        }
+    };
+    let before = engine.st.used;
+    let mut extra = Vec::new();
+    extra.push(f);
+    let freed = engine.collect(extra.as_slice());
+    // The 500 objects and their array were garbage.
+    assert!(freed >= 900);
+    assert!(engine.st.used.saturating_add(freed) == before);
+    match engine.call(f, Vec::new()) {
+        (Outcome::Finished, Value::VNum(b)) => assert!(b == float::from_i64(42).bits),
+        _ => assert!(false),
+    }
+    // A second collection finds nothing more to free but what the call left.
+    let again = engine.collect(extra.as_slice());
+    assert!(again < 100);
+    match engine.call(f, Vec::new()) {
+        (Outcome::Finished, Value::VNum(b)) => assert!(b == float::from_i64(42).bits),
+        _ => assert!(false),
+    }
+}
+
+/// (Wave 71) A program whose garbage outgrows the heap between top-level statements runs out
+/// of heap without collections and finishes with them (`run_collected`).
+#[test]
+#[partial]
+fn gc_lets_garbage_run_in_a_small_heap() {
+    let mut src: Vec<u8> = Vec::new();
+    src.extend_from_slice(b"function churn() { var a = []; for (var i = 0; i < 2000; i++) a.push(i); return a.length; }\nvar n = 0;\n");
+    let mut k = 0;
+    while k < 40 {
+        src.extend_from_slice(b"n += churn();\n");
+        k += 1;
+    }
+    src.extend_from_slice(b"console.log(n);\n");
+    let limits = Limits { steps: 50_000_000, heap: GC_HEAP, depth: 2000 };
+    let (o1, _, _) = run_collected(limits, src.as_slice(), false, true);
+    match o1 {
+        Outcome::OutOfHeap => {}
+        _ => assert!(false),
+    }
+    let limits2 = Limits { steps: 50_000_000, heap: GC_HEAP, depth: 2000 };
+    let (o2, out2, high2) = run_collected(limits2, src.as_slice(), false, false);
+    match o2 {
+        Outcome::Finished => {}
+        _ => assert!(false),
+    }
+    assert!(out2.as_slice() == b"80000\n" as &[u8]);
+    assert!(high2 <= GC_HEAP);
+}
+
+/// The heap of `gc_lets_garbage_run_in_a_small_heap`: the engine's setup and prelude (about
+/// 2 200 units), and room for a few rounds of garbage (about 2 000 units each) but not forty.
+const GC_HEAP: usize = 20_000;
+
+/// (Wave 71) Running out of heap inside a `try` with a catch clause throws a RangeError
+/// (`specs.heap_catch`); the next top-level statement runs after a collection freed the array.
+/// Without a catch clause it is still the end of the run.
+#[test]
+#[partial]
+fn out_of_heap_is_catchable() {
+    let src = b"var r = 0;\nfunction fill() { var a = [0]; try { while (true) a = a.concat(a, [0]); } catch (e) { r = e; } }\nfill();\nconsole.log(r instanceof RangeError, r.message);\n";
+    let limits = Limits { steps: 50_000_000, heap: GC_HEAP, depth: 2000 };
+    let (o, out, _) = run_collected(limits, src, false, false);
+    match o {
+        Outcome::Finished => {}
+        _ => assert!(false),
+    }
+    assert!(out.as_slice() == b"true out of heap\n" as &[u8]);
+    let src2 = b"var a = []; try { } finally { }\nwhile (true) a.push([0, 0, 0, 0]);\n";
+    let limits2 = Limits { steps: 50_000_000, heap: GC_HEAP, depth: 2000 };
+    let (o2, _, _) = run_collected(limits2, src2, false, false);
+    match o2 {
+        Outcome::OutOfHeap => {}
+        _ => assert!(false),
+    }
+}
+
+/// (Wave 71) `eval` and `Function` of a string are refused with an EvalError, except the
+/// global-object idioms; `BigInt` stays undefined and its literals do not parse.
+#[test]
+#[partial]
+fn eval_refused() {
+    let (out, _) = run_console(b"try { eval('1 + 2'); } catch (e) { console.log(e.name, e instanceof Error); }\ntry { new Function('a', 'return a'); } catch (e) { console.log(e.name); }\nconsole.log(eval('this') === globalThis, Function('return this')() === globalThis, eval(5), typeof BigInt);\n");
+    assert!(out.as_slice() == b"EvalError true\nEvalError\ntrue true 5 undefined\n" as &[u8]);
+    let limits = Limits { steps: 1_000_000, heap: 1_000_000, depth: 200 };
+    let (o, _, _) = run_collected(limits, b"var x = 10n;\n", false, false);
+    match o {
+        Outcome::Syntax(_) => {}
+        _ => assert!(false),
+    }
 }

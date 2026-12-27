@@ -21,15 +21,15 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, 
     M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN, OP_INSTANCEOF, A_HASOWNPROPERTY,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
-    A_UNDEFINED, A_NAN, A_INFINITY, A_M_REDECL_A, A_M_REDECL_B, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
+    A_UNDEFINED, A_NAN, A_INFINITY, A_ARGUMENTS, A_H_STRICT, A_H_GOBJ, A_H_OOM, A_M_REDECL_A, A_M_REDECL_B, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
     A_ERROR, A_TYPEERROR, A_RANGEERROR, A_SYNTAXERROR, A_OBJECT, A_ARRAY,
-    KW_TYPEOF, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_TILDE, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
+    KW_TYPEOF, KW_DELETE, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_TILDE, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
     P_ADD_ASSIGN, P_SUB_ASSIGN, P_MUL_ASSIGN, P_DIV_ASSIGN, P_MOD, P_MUL, P_DIV,
     A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED,
     M_RE, A_MATCH, A_MATCHALL, A_REPLACE, A_REPLACEALL, A_SEARCH, N_ACCESSOR,
     A_REPEAT, A_PADSTART, A_PADEND, A_LASTINDEXOF, A_TRIMSTART, A_TRIMEND, A_TRIMLEFT, A_TRIMRIGHT, A_AT,
-    A_CODEPOINTAT, A_LOCALECOMPARE, A_FINDLAST, A_FINDLASTINDEX, A_TOSORTED, A_TOREVERSED, A_WITH, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT,
+    A_CODEPOINTAT, A_LOCALECOMPARE, A_NORMALIZE, A_FINDLAST, A_FINDLASTINDEX, A_TOSORTED, A_TOREVERSED, A_WITH, A_COPYWITHIN, A_REDUCERIGHT, A_TOSPLICED, A_TOLOCALESTRING, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT,
     A_FLATMAP, A_ENTRIES, A_KEYS, A_VALUES, A_M_SYMBOL
 from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
     cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq, proto
@@ -126,12 +126,34 @@ reference_error st msg = throw_error st A_REFERENCEERROR msg
 abbrev pub bound_value : {H : Type 0} → St H → Bind → St H × Done
 bound_value st b = cond b.ready (st, DNormal b.val) (reference_error st A_M_TDZ)
 
-abbrev pub read_found : {H : Type 0} → St H → Option (ℕ × ℕ) → St H × Done
-read_found st None = reference_error st A_M_NOT_DEFINED
-read_found st (Some (c, i)) = bound_value st (bind_at st c i)
+-- (Wave 71) A name bound nowhere: a ReferenceError whose message names it, "x is not defined"
+-- (before wave 71 the message was "is not defined" alone).
+abbrev pub not_defined : {H : Type 0} → St H → ℕ → St H × Done
+not_defined st name =
+    alloc_then (new_str st ((str_at st name ++ [ 32 ]) ++ str_at st A_M_NOT_DEFINED)) (λ st1 m. throw_error st1 A_REFERENCEERROR m)
 
-abbrev pub read_var : {H : Type 0} → St H → ℕ → ℕ → St H × Done
-read_var st env name = read_found st (lookup st env name)
+-- Host objects (`VHost(k)` with k at least `HOST_OBJ`, below).
+abbrev pub is_hobj : Value → Bool
+is_hobj (VHost k) = leb HOST_OBJ k
+is_hobj _ = false
+
+-- (Wave 71) Whether code in scope env is strict: a strict function (a `"use strict"` directive
+-- in it or around it, or a class member) has the hidden `var` name `A_H_STRICT`, which the
+-- scope chain finds. The top level of a script is never strict here (a departure).
+abbrev pub found_pair : Option (ℕ × ℕ) → Bool
+found_pair (Some _) = true
+found_pair None = false
+
+-- (Wave 71) The global object: the value of the global scope's hidden first variable A_H_GOBJ
+-- (the setup's, `Engine::set_global_object`), else the global scope itself.
+abbrev pub gobj_bind : Bind → Value
+gobj_bind b = cond (eqb b.name A_H_GOBJ) b.val (VRef 0)
+
+abbrev pub gobj : {H : Type 0} → St H → Value
+gobj st = gobj_bind (bind_at st 0 0)
+
+abbrev pub strict_at : {H : Type 0} → St H → ℕ → Bool
+strict_at st env = found_pair (lookup st env A_H_STRICT)
 
 -- ---- Expressions
 
@@ -189,12 +211,16 @@ array_lit L st env s n =
     with_ok (ev_list L st env s n) (λ st1 vals. Some (alloc_then (alloc st1 (CArr vals)) (λ st2 c. (st2, DNormal (VRef c)))))
 
 -- An object literal: a new object, then each property's value set in order.
+-- A computed property `[ke]: e` of object c: the key, the value, then the write (wave 71: its own
+-- definition, the same as before).
+abbrev pub prop_c : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+prop_c L st env c ke e =
+    then (L.expr st env ke) (λ st1 kv. then (L.expr st1 env e) (λ st2 v. Some (put_key L.d st2 (VRef c) kv v)))
+
 abbrev pub prop_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → Node → (St H → Sem H Done) → Sem H Done
 prop_go L st env c (Node.Prop k e) more =
     then (L.expr st env e) (λ st1 v. ok_go (set_prop st1 c k v) more)
-prop_go L st env c (Node.PropC ke e) more =
-    then (L.expr st env ke) (λ st1 kv. then (L.expr st1 env e) (λ st2 v.
-    then (Some (put_key L.d st2 (VRef c) kv v)) (λ st3 _. more st3)))
+prop_go L st env c (Node.PropC ke e) more = then (prop_c L st env c ke e) (λ st3 _. more st3)
 prop_go _ st _ _ _ more = more st
 
 abbrev pub props_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → List ℕ → Sem H Done
@@ -217,7 +243,9 @@ closure st e name env =
          alloc_then (alloc st1 (CFun e sc)) (λ st2 c.
          ok_then (add_bind st2 sc (mk_bind name (VRef c) true true)) (λ st3. (st3, DNormal (VRef c))))))
 
--- `typeof x` of a name bound nowhere is "undefined" (and x is not evaluated).
+-- `typeof x` of a name bound nowhere is "undefined" (and x is not evaluated). (Wave 71) When
+-- the global object is the host's, x may be a property of it: UNSPECIFIED (the code asks the
+-- host, `read_found`).
 abbrev pub unbound_in : {H : Type 0} → St H → ℕ → Node → Bool
 unbound_in st env (Node.Ident a) = elim (lookup st env a) [ None ↦ true | Some _ ↦ false ]
 unbound_in _ _ _ = false
@@ -235,17 +263,25 @@ unary_value d st op v =
         (cond (user_prim st v) None
             (then (to_number d st v) (λ st1 n. Some (st1, DNormal (num_unary op n))))))
 
+-- (Wave 71) `delete name` (the parser makes it `Unary (KW_DELETE + 100)` of an identifier): true
+-- for a name bound nowhere, else false (a variable is not deleted; ECMAScript deletes a global
+-- made by a sloppy assignment, a departure).
 abbrev pub unary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
 unary L st env op x =
-    cond (eqb op (KW_TYPEOF + 100) && unbound_in st env (node_at L.prog x)) (Some (st, DNormal (VStr A_UNDEFINED)))
-        (then (L.expr st env x) (λ st1 v. unary_value L.d st1 op v))
+    cond (eqb op (KW_DELETE + 100)) (Some (st, DNormal (VBool (unbound_in st env (node_at L.prog x)))))
+    (cond (eqb op (KW_TYPEOF + 100) && unbound_in st env (node_at L.prog x))
+        (cond (is_hobj (gobj st)) None (Some (st, DNormal (VStr A_UNDEFINED))))
+        (then (L.expr st env x) (λ st1 v. unary_value L.d st1 op v)))
 
--- Where an assignment target writes: a variable (a ReferenceError if the name is bound nowhere),
--- or a property of the value of an expression; anything else is a TypeError.
+-- Where an assignment target writes: a variable, or a property of the value of an expression;
+-- anything else is a TypeError. (Wave 71) A name bound nowhere is, in strict code, a
+-- ReferenceError (`not_defined`), and in sloppy code the property of that name of the global
+-- object (`gobj`): assigning creates a global variable (restated; old wording: a
+-- ReferenceError "is not defined" everywhere).
 abbrev pub place_of : {H : Type 0} → Lv H → St H → ℕ → Node → Sem H (Result Place Done)
 place_of _ st env (Node.Ident a) = elim (lookup st env a) [
     Some (c, i) ↦ Some (st, Ok (PVar c i))
-  | None ↦ stop_pair (reference_error st A_M_NOT_DEFINED) ]
+  | None ↦ cond (strict_at st env) (stop_pair (not_defined st a)) (Some (st, Ok (PKey (gobj st) (VStr a)))) ]
 place_of L st env (Node.Member o k) = then_r (L.expr st env o) (λ st1 v. Some (st1, Ok (PKey v (VStr k))))
 place_of L st env (Node.Index o i) =
     then_r (L.expr st env o) (λ st1 ov. then_r (L.expr st1 env i) (λ st2 iv. cond (user_prim st2 iv) None (Some (st2, Ok (PKey ov iv)))))
@@ -307,10 +343,7 @@ host_call ans st k args = host_reply st (ans st.host k args st.strs)
 -- property calls host function `HOST_GET` with the object and the key, writing one calls
 -- `HOST_SET` with the object, the key and the value (the assignment's value is the value
 -- written, unless the host throws), and a method call `o.k(…)` calls `HOST_METHOD` with the
--- object, the name and the arguments.
-abbrev pub is_hobj : Value → Bool
-is_hobj (VHost k) = leb HOST_OBJ k
-is_hobj _ = false
+-- object, the name and the arguments (`is_hobj`, above).
 
 -- ---- (Wave 57) Expandos: a host object's own script properties
 --
@@ -345,18 +378,34 @@ abbrev pub proto_get : {H : Type 0} → ℕ → St H → Value → Value → St 
 proto_get d st (VRef p) k = get_key d st (VRef p) k
 proto_get _ st _ _ = (st, DNormal VUndef)
 
+-- (Wave 71) The host's global object (dom's `window`, `Engine::set_global_object`): its free
+-- names are the global variables (`get_key`/`put_key` of the global scope, cell 0, specs/Ops.antt
+-- `scope_get`/`named_put`), and a name no variable has is read from the host prototype.
+abbrev pub is_gobj : {H : Type 0} → St H → Value → Bool
+is_gobj st o = is_hobj o && is_hobj (gobj st) && eqb (hobj_key o) (hobj_key (gobj st))
+
+abbrev pub undef_value : Value → Bool
+undef_value VUndef = true
+undef_value _ = false
+
+abbrev pub global_free : {H : Type 0} → ℕ → St H → Value → St H × Done
+global_free d st k =
+    normal_then (get_key d st (VRef 0) k) (λ st1 v. cond (undef_value v) (proto_get d st1 st1.hproto k) (st1, DNormal v))
+
+-- Restated in wave 71 (old wording: the `elim` below for every host object; now the host's
+-- global object reads `global_free` and writes the global scope).
 abbrev pub free_get : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
-free_get d st o k = elim (hx_find st.hexp (hobj_key o)) [
+free_get d st o k = cond (is_gobj st o) (global_free d st k) (elim (hx_find st.hexp (hobj_key o)) [
     Some c ↦ get_key d st (VRef c) k
-  | None ↦ proto_get d st st.hproto k ]
+  | None ↦ proto_get d st st.hproto k ])
 
 abbrev pub hx_new : {H : Type 0} → St H → ℕ → ℕ → St H
 hx_new st o c = record st { hexp = st.hexp ++ ((o, c) ∷ []) }
 
 abbrev pub free_put : {H : Type 0} → ℕ → St H → Value → Value → Value → St H × Done
-free_put d st o k v = elim (hx_find st.hexp (hobj_key o)) [
+free_put d st o k v = cond (is_gobj st o) (put_key d st (VRef 0) k v) (elim (hx_find st.hexp (hobj_key o)) [
     Some c ↦ put_key d st (VRef c) k v
-  | None ↦ alloc_then (alloc st (hx_cell st st.hproto)) (λ st1 c. put_key d (hx_new st1 (hobj_key o) c) (VRef c) k v) ]
+  | None ↦ alloc_then (alloc st (hx_cell st st.hproto)) (λ st1 c. put_key d (hx_new st1 (hobj_key o) c) (VRef c) k v) ])
 
 -- The host's reply hr to a read of property k of host object o.
 abbrev pub host_got : {H : Type 0} → ℕ → St H → Value → Value → H × Reply → St H × Done
@@ -377,6 +426,30 @@ abbrev pub key_put : {H : Type 0} → Answer H → ℕ → St H → Value → Va
 key_put ans d st o k v =
     cond (is_hobj o) (host_put d st o k v (ans st.host HOST_SET (o ∷ k ∷ v ∷ []) st.strs))
         (put_key d st o k v)
+
+-- ---- (Wave 71) Reading a variable
+--
+-- The nearest binding of the name in the scope chain (a ReferenceError in its dead zone). A name
+-- bound nowhere: when the global object is the host's, the host's property of that name
+-- (`HOST_GET` of the global object; for a free name, the host prototype's property if it has
+-- one); else (and when neither has it) a ReferenceError "x is not defined". Restated (old
+-- wording: `read_found st None = reference_error st A_M_NOT_DEFINED`, with no host case).
+abbrev pub free_ident : {H : Type 0} → St H → Value → ℕ → St H × Done
+free_ident st (VRef p) name = elim (obj_lookup st p (str_at st name)) [
+    Some v ↦ (st, DNormal v)
+  | None ↦ not_defined st name ]
+free_ident st _ name = not_defined st name
+
+abbrev pub host_ident : {H : Type 0} → St H → ℕ → H × Reply → St H × Done
+host_ident st name hr = cond (is_free hr.1) (free_ident (record st { host = hr.0 }) st.hproto name) (host_reply st hr)
+
+abbrev pub read_found : {H : Type 0} → Answer H → St H → ℕ → Option (ℕ × ℕ) → St H × Done
+read_found ans st name None =
+    cond (is_hobj (gobj st)) (host_ident st name (ans st.host HOST_GET ((gobj st) ∷ VStr name ∷ []) st.strs)) (not_defined st name)
+read_found _ st _ (Some (c, i)) = bound_value st (bind_at st c i)
+
+abbrev pub read_var : {H : Type 0} → Answer H → St H → ℕ → ℕ → St H × Done
+read_var ans st env name = read_found ans st name (lookup st env name)
 
 abbrev pub get_at : {H : Type 0} → Answer H → ℕ → St H → Place → St H × Done
 get_at ans d st (PVar c i) = get_place d st (PVar c i)
@@ -905,10 +978,24 @@ fun_done (Some (st, r)) = Some (st, fun_result r)
 -- `this` in a call: a function that uses `this` has it among its `var` names (the parser puts it
 -- there; an arrow function, whose `this` is that of the code around it, never has it), and the
 -- call sets it to the call's `this`. A function that does not use `this` is called as before.
+-- (Wave 71) In a sloppy function (no `A_H_STRICT` in its scope sc), a `this` of undefined or
+-- null is the global object (`gobj`). Restated (old wording: `this` as given, every
+-- function strict).
+abbrev pub this_for : {H : Type 0} → St H → ℕ → Value → Value
+this_for st sc this = cond (nullish_value this && not (is_some (bind_in st sc A_H_STRICT))) (gobj st) this
+
 abbrev pub bind_this : {H : Type 0} → St H → ℕ → Value → St H
 bind_this st sc this = elim (bind_in st sc A_THIS) [
-    Some i ↦ set_bind st sc i (mk_bind A_THIS this true true)
+    Some i ↦ set_bind st sc i (mk_bind A_THIS (this_for st sc this) true true)
   | None ↦ st ]
+
+-- (Wave 71) `arguments` in a call: a function that uses it (or whose arrows do) has it among its
+-- `var` names (the parser puts it there), and the call sets it to a new array of the arguments
+-- (one unit, and one per argument). An array, not an arguments object (a departure).
+abbrev pub bind_arguments : {H : Type 0} → St H → ℕ → List Value → Bool × St H
+bind_arguments st sc args = elim (bind_in st sc A_ARGUMENTS) [
+    Some i ↦ elim_alloc (alloc st (CArr args)) (λ st1 c. (true, set_bind st1 sc i (mk_bind A_ARGUMENTS (VRef c) false true)))
+  | None ↦ (true, st) ]
 
 -- A call of function node f closed over scope fenv, with `this` and the arguments: a new scope
 -- under fenv, with the parameters, the `var` names (`this` set) and the hoisted declarations of
@@ -918,8 +1005,9 @@ call_body L st fenv this args ps pn bs bn vs vn =
     alloc_go (alloc st (CScope fenv [])) (λ st1 sc.
     ok_go (bind_params L.prog st1 sc ps pn args) (λ st2.
     ok_go (bind_vars L.prog st2 sc vs vn) (λ st3.
-    then (Some (hoist L.prog (bind_this st3 sc this) sc bs bn)) (λ st4 _.
-    fun_done (run_list L st4 sc bs bn)))))
+    ok_go (bind_arguments st3 sc args) (λ st5.
+    then (Some (hoist L.prog (bind_this st5 sc this) sc bs bn)) (λ st4 _.
+    fun_done (run_list L st4 sc bs bn))))))
 
 abbrev pub call_node : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → Node → Sem H Done
 call_node L st fenv this args (Node.Func _ ps pn bs bn vs vn _) = call_body L st fenv this args ps pn bs bn vs vn
@@ -1001,6 +1089,7 @@ lib_array a = eqb a A_SORT || eqb a A_REVERSE || eqb a A_SPLICE || eqb a A_SHIFT
     || eqb a A_FILL || eqb a A_FLAT || eqb a A_FLATMAP || eqb a A_LASTINDEXOF || eqb a A_AT
     || eqb a A_ENTRIES || eqb a A_KEYS || eqb a A_VALUES
     || eqb a A_FINDLAST || eqb a A_FINDLASTINDEX || eqb a A_TOSORTED || eqb a A_TOREVERSED || eqb a A_WITH
+    || eqb a A_COPYWITHIN || eqb a A_REDUCERIGHT || eqb a A_TOSPLICED || eqb a A_TOLOCALESTRING
 
 -- (Wave 57) `join`/`toString` of an array with an element (or a separator) that converts through
 -- script methods: UNSPECIFIED (each such element's ToString calls them).
@@ -1016,8 +1105,10 @@ array_call L st (VRef c) a args =
         (cond (eqb a A_REDUCE) (array_reduce L st c args)
         (cond (lib_array a) None
             (call_method L st (VRef c) a args))))))
-        (Some (type_error st A_M_NOT_FUNCTION))
-array_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
+        None
+array_call _ st VUndef _ _ = Some (type_error st A_M_NOT_FUNCTION)
+array_call _ st VNull _ _ = Some (type_error st A_M_NOT_FUNCTION)
+array_call _ _ _ _ _ = None
 
 -- The string methods that take a regular expression (`src/rx.rt`): UNSPECIFIED here (their
 -- matches are what `regex`'s `exec_spec` says, `rx::rx_exec`).
@@ -1028,7 +1119,7 @@ rx_method a = eqb a A_MATCH || eqb a A_MATCHALL || eqb a A_REPLACE || eqb a A_RE
 abbrev pub lib_string : ℕ → Bool
 lib_string a = eqb a A_REPEAT || eqb a A_PADSTART || eqb a A_PADEND || eqb a A_LASTINDEXOF
     || eqb a A_TRIMSTART || eqb a A_TRIMEND || eqb a A_TRIMLEFT || eqb a A_TRIMRIGHT || eqb a A_AT
-    || eqb a A_CODEPOINTAT || eqb a A_LOCALECOMPARE
+    || eqb a A_CODEPOINTAT || eqb a A_LOCALECOMPARE || eqb a A_NORMALIZE
 
 -- A number's `toString(radix)` with a radix given: UNSPECIFIED here (`src/methods.rt`, V8's
 -- digits, tested against node).
@@ -1329,11 +1420,12 @@ decls_then (st, None) k = k st
 
 -- A program: (a script only) its declarations checked and noted; then its `var` names and
 -- hoisted declarations in the global scope (cell 0), then its statements. The prelude runs as a
--- non-script (`script` false): its names stay built-ins.
+-- non-script (`script` false): its names stay built-ins. (Wave 71) Top-level `this` is the
+-- global object (restated; old wording: undefined, no `bind_this`).
 abbrev pub program_rest : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 program_rest L st bs bn vs vn =
     ok_go (bind_vars L.prog st 0 vs vn) (λ st1.
-    then (Some (hoist L.prog st1 0 bs bn)) (λ st2 _. run_list L st2 0 bs bn))
+    then (Some (hoist L.prog (bind_this st1 0 (gobj st1)) 0 bs bn)) (λ st2 _. run_list L st2 0 bs bn))
 
 abbrev pub program_node : {H : Type 0} → Lv H → Bool → St H → Node → Sem H Done
 program_node L script st (Node.Func _ _ _ bs bn vs vn _) =
@@ -1361,7 +1453,7 @@ expr_node _ st _ _ (Node.Num v) = Some (st, DNormal (VNum v))
 expr_node _ st _ _ (Node.Str a) = Some (st, DNormal (VStr a))
 expr_node _ st _ _ (Node.Bool b) = Some (st, DNormal (VBool b))
 expr_node _ st _ _ Node.Null = Some (st, DNormal VNull)
-expr_node _ st env _ (Node.Ident a) = Some (read_var st env a)
+expr_node L st env _ (Node.Ident a) = Some (read_var L.ans st env a)
 expr_node L st env _ (Node.Tpl s n) = template L st env s n
 expr_node L st env _ (Node.Arr s n) = array_lit L st env s n
 expr_node L st env _ (Node.Obj s n) = object_lit L st env s n
@@ -1425,10 +1517,26 @@ keep_normal (Some (st, x)) _ = Some (st, x)
 abbrev pub finally_part : {H : Type 0} → Lv H → St H → ℕ → ℕ → Done → Sem H Done
 finally_part L st env f r = cond (eqb f 0) (Some (st, r)) (keep_normal (L.stmt st env f) r)
 
--- `try b catch (prm) h finally f`.
+-- (Wave 71) The RangeError made at the start (the hidden global `A_H_OOM`), if there is one.
+abbrev pub oom_error : {H : Type 0} → St H → Option Value
+oom_error st = elim (bind_in st 0 A_H_OOM) [ Some i ↦ Some (bind_at st 0 i).val | None ↦ None ]
+
+-- (Wave 71) Running out of heap in a `try` block with a catch clause (h ≠ 0) throws that
+-- RangeError instead, so the handler runs; any other completion stays.
+abbrev pub heap_catch : {H : Type 0} → St H → ℕ → Done → Done
+heap_catch st h (DHalt x) = cond (eqb x H_HEAP && not (eqb h 0))
+    (elim (oom_error st) [ Some v ↦ DThrow v | None ↦ DHalt x ]) (DHalt x)
+heap_catch _ _ r = r
+
+abbrev pub heap_caught : {H : Type 0} → Sem H Done → ℕ → Sem H Done
+heap_caught None _ = None
+heap_caught (Some (st, r)) h = Some (st, heap_catch st h r)
+
+-- `try b catch (prm) h finally f`. (Wave 71) The block's completion goes through `heap_caught`
+-- (old wording: "after_try (L.stmt st env b)": running out of heap was never caught).
 abbrev pub try_stmt : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
 try_stmt L st env b prm h f =
-    after_try (L.stmt st env b) (λ st1 r.
+    after_try (heap_caught (L.stmt st env b) h) (λ st1 r.
     after_try (caught L st1 env prm h r) (λ st2 r2. finally_part L st2 env f r2))
 
 -- One statement node, after its step.

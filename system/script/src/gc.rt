@@ -1,0 +1,290 @@
+//! (Wave 71) The garbage collector: mark from the roots (`specs.gc_roots`), check that the marks
+//! are closed (`specs.Closed`), then sweep: every cell that is not marked becomes an empty
+//! closure (`CFun(0, 0)`, size 0) and `used` drops by its size. It runs only where the embedder
+//! knows every live reference (`Engine::collect` and the collecting runners in `src/run.rt`),
+//! never inside the evaluator.
+//!
+//! The theorem (`collect`'s `kept`): every cell reachable from the roots (`specs.Reach`) has the
+//! same contents after a collection. The mark is not proved to find every reachable cell: the
+//! closure check, which is proved, decides that, and a collection whose marks are not closed
+//! frees nothing. Cells are never moved or reused (an allocation still appends: `specs.alloc`),
+//! and strings are not collected.
+
+use crate::*;
+use crate::heap::*;
+
+/// The cell a value refers to (`specs.vref`).
+fn vref(v: Value) -> Option<usize>
+    ensures { result ≡ specs.vref v }
+{
+    match v {
+        Value::VRef(c) => Some(c),
+        _ => None,
+    }
+}
+
+fn bind_val(bs: &[Bind], i: usize) -> Value
+    ensures { result ≡ specs.bind_val bs.now i }
+{
+    if i < bs.len() { bs[i].val } else { Value::VUndef }
+}
+
+fn ent_val(es: &[Entry], i: usize) -> Value
+    ensures { result ≡ specs.ent_val es.now i }
+{
+    if i < es.len() { es[i].val } else { Value::VUndef }
+}
+
+fn val_at(vs: &[Value], i: usize) -> Value
+    ensures { result ≡ specs.val_at vs.now i }
+{
+    if i < vs.len() { vs[i] } else { Value::VUndef }
+}
+
+/// Slot j of a cell (`specs.slot`).
+fn slot(cell: &Cell, j: usize) -> Option<usize>
+    ensures { result ≡ specs.slot cell.now j }
+{
+    match cell {
+        Cell::CScope(p, bs) => if j == 0 { Some(*p) } else { vref(bind_val(bs.as_slice(), j - 1)) },
+        Cell::CObj(es) => vref(ent_val(es.as_slice(), j)),
+        Cell::CArr(vs) => vref(val_at(vs.as_slice(), j)),
+        Cell::CFun(_, s) => if j == 0 { Some(*s) } else { None },
+        Cell::CBound(t, h, vs) => {
+            if j == 0 {
+                vref(*t)
+            } else if j == 1 {
+                vref(*h)
+            } else {
+                vref(val_at(vs.as_slice(), j - 2))
+            }
+        }
+        Cell::CInst(p, es) => if j == 0 { vref(*p) } else { vref(ent_val(es.as_slice(), j - 1)) },
+        Cell::CCtor(_, s, es) => if j == 0 { Some(*s) } else { vref(ent_val(es.as_slice(), j - 1)) },
+    }
+}
+
+/// How many slots a cell has (`specs.nslots`).
+fn nslots(cell: &Cell) -> usize
+    ensures { result ≡ specs.nslots cell.now }
+{
+    match cell {
+        Cell::CScope(_, bs) => bs.len() + 1,
+        Cell::CObj(es) => es.len(),
+        Cell::CArr(vs) => vs.len(),
+        Cell::CFun(_, _) => 1,
+        Cell::CBound(_, _, vs) => vs.len() + 2,
+        Cell::CInst(_, es) => es.len() + 1,
+        Cell::CCtor(_, _, es) => es.len() + 1,
+    }
+}
+
+/// Appends the cell v refers to, if any.
+fn push_ref(out: &mut Vec<usize>, v: Value)
+    ensures { out.new ≡ out.old ++ specs.opt_list (specs.vref v) }
+{
+    match v {
+        Value::VRef(c) => out.push(c),
+        _ => {}
+    }
+}
+
+/// Appends the cells the values refer to (`specs.vals_refs`).
+fn push_refs(out: &mut Vec<usize>, vs: &[Value])
+    ensures { out.new ≡ out.old ++ specs.vals_refs vs.now }
+{
+    for &v in vs {
+        push_ref(out, v);
+    }
+}
+
+/// The roots of a collection (`specs.gc_roots`).
+fn roots_of<H: Host>(st: &St<H>, extra: &[Value]) -> Vec<usize>
+    ensures { result ≡ specs.gc_roots st.now extra.now }
+{
+    let mut out: Vec<usize> = Vec::new();
+    out.push(0);
+    push_refs(&mut out, extra);
+    for j in st.jobs.as_slice() {
+        push_ref(&mut out, j.f);
+        push_refs(&mut out, j.args.as_slice());
+        push_ref(&mut out, j.cut);
+    }
+    for x in st.rejected.as_slice() {
+        push_ref(&mut out, x.0);
+        push_ref(&mut out, x.1);
+    }
+    out.extend_from_slice(st.errs.as_slice());
+    for h in st.hexp.as_slice() {
+        if h.0 >= HOST_OBJ {
+            out.push(h.1);
+        }
+    }
+    push_ref(&mut out, st.hproto);
+    out
+}
+
+/// Marks cell b and queues it, if it is a cell not marked yet.
+fn mark_one(marks: &mut Vec<bool>, work: &mut Vec<usize>, b: usize) -> bool
+    ensures { length marks.new ≡ length marks.old }
+{
+    if b < marks.len() && !marks[b] {
+        marks[b] = true;
+        work.push(b);
+        return true;
+    }
+    false
+}
+
+/// Marks the cells reachable from the queued ones through slots.
+fn mark_slots<H: Host>(st: &St<H>, marks: &mut Vec<bool>, work: &mut Vec<usize>)
+    ensures { length marks.new ≡ length marks.old }
+{
+    let n = st.cells.len();
+    // Each cell is queued at most once, so the queue empties within n + 1 turns.
+    let mut fuel = n + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        let a = match work.pop() {
+            Some(a) => a,
+            None => return,
+        };
+        if a < n {
+            let cell = &st.cells[a];
+            let m = nslots(cell);
+            let mut j = 0;
+            while j < m {
+                match slot(cell, j) {
+                    Some(b) => {
+                        let _ = mark_one(marks, work, b);
+                    }
+                    None => {}
+                }
+                j += 1;
+            }
+        }
+    }
+}
+
+/// The marks: the roots, then what their slots and expandos lead to. Not proved complete (the
+/// closure check is).
+fn mark<H: Host>(st: &St<H>, roots: &[usize]) -> Vec<bool> {
+    let n = st.cells.len();
+    let mut marks: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        marks.push(false);
+        i += 1;
+    }
+    let mut work: Vec<usize> = Vec::new();
+    for &r in roots {
+        let _ = mark_one(&mut marks, &mut work, r);
+    }
+    let mut round = 0;
+    while round <= n {
+        mark_slots(st, &mut marks, &mut work);
+        let mut changed = false;
+        for h in st.hexp.as_slice() {
+            let live = h.0 >= marks.len() || marks[h.0];
+            if live && mark_one(&mut marks, &mut work, h.1) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return marks;
+        }
+        round += 1;
+    }
+    marks
+}
+
+/// Whether the marks are closed (`specs.Closed`): every root is marked, and so is every cell a
+/// marked cell's slot or expando points to.
+fn closed<H: Host>(st: &St<H>, roots: &[usize], marks: &[bool]) -> bool
+    ensures { result ≡ true → specs.Closed st.now roots.now marks.now }
+{
+    let n = st.cells.len();
+    if marks.len() != n {
+        return false;
+    }
+    let mut i = 0;
+    while i < roots.len() {
+        let r = roots[i];
+        if r < n && !marks[r] {
+            return false;
+        }
+        i += 1;
+    }
+    let mut a = 0;
+    while a < n {
+        if marks[a] {
+            let cell = &st.cells[a];
+            let m = nslots(cell);
+            let mut j = 0;
+            while j < m {
+                match slot(cell, j) {
+                    Some(b) => {
+                        if b < n && !marks[b] {
+                            return false;
+                        }
+                    }
+                    None => {}
+                }
+                j += 1;
+            }
+        }
+        a += 1;
+    }
+    let mut k = 0;
+    while k < st.hexp.len() {
+        let (x, b) = st.hexp[k];
+        if (x >= n || marks[x]) && b < n && !marks[b] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether cell c is marked (`specs.marked`).
+fn is_marked(marks: &[bool], c: usize) -> bool
+    ensures { result ≡ specs.marked marks.now c }
+{
+    c < marks.len() && marks[c]
+}
+
+/// Frees every cell that is not marked: it becomes `CFun(0, 0)` and `used` drops by its size.
+/// The units freed.
+fn sweep<H: Host>(st: &mut St<H>, marks: &[bool]) -> usize
+    ensures kept { (c : ℕ) → specs.marked marks.now c ≡ true → specs.cell_at st.new c ≡ specs.cell_at st.old c }
+    ensures cells { length st.new.cells ≡ length st.old.cells }
+    ensures spent { specs.Spent st.old st.new }
+{
+    let n = st.cells.len();
+    let mut freed: usize = 0;
+    let mut c = 0;
+    while c < n {
+        if !is_marked(marks, c) {
+            let s = free_cell(st, c);
+            freed = freed.saturating_add(s);
+        }
+        c += 1;
+    }
+    freed
+}
+
+/// A collection, with `extra` the values the embedder holds: the heap units freed. Every cell
+/// reachable from the roots keeps its contents (`kept`), the cells stay where they are
+/// (`cells`), and nothing else of the state changes but `used` (`same`).
+pub fn collect<H: Host>(st: &mut St<H>, extra: &[Value]) -> usize
+    ensures kept { (c : ℕ) → specs.Reach st.old (specs.gc_roots st.old extra.now) c → specs.cell_at st.new c ≡ specs.cell_at st.old c }
+    ensures cells { length st.new.cells ≡ length st.old.cells }
+    ensures spent { specs.Spent st.old st.new }
+{
+    let roots = roots_of(st, extra);
+    let marks = mark(st, roots.as_slice());
+    if !closed(st, roots.as_slice(), marks.as_slice()) {
+        return 0;
+    }
+    sweep(st, marks.as_slice())
+}
