@@ -140,6 +140,49 @@ the box3 reading (`ua_s3`, `mk_sheet w t = record { rules = parse_b3w w t }`; wa
 `computed_box`). `ua_sheet` is unchanged (`parse_bw`, `ua_s`), but `ua_text` gained the
 `table{border-spacing:2px}` rule.
 
+## Wave 70 (paint): calc, aspect-ratio, fields, decorations
+
+**Item 1.** `clen` (≡ `specs.clen`) maps css's math lengths (kinds 14 sum, 15 `min()`, 16
+`max()`: `pc` hundredths of a percent, `v` hundredths of a px, `pc_neg`/`neg` signs) onto boxes'
+calc lengths (kind `16 + 4·op + 2·pc_neg + neg`, `v = min(pc, 65535)·65536 + min(px, 65535)`);
+`calc_st` applies it to width, height, min/max, margins; `ext3` to gaps, `text-indent` and
+offsets; `basis_of` to `flex-basis`. `asp_st`: `aspect-ratio` with one side px and the other
+auto sets the other (rounded down). `fld_sp`: an empty single-line text field (also password)
+shows one U+00A0, so it is one line high as in browsers (it was 4 px). Not done: vertical
+`border-spacing`, `caption-side: bottom` (boxes' table layout has neither), `object-position`
+(css does not parse it: `fit_x`/`fit_y` stay centred).
+
+**Item 2: decorations** (`src/deco.rt`, not specified). `lay_out` also computes, for each item,
+a `boxes::Deco` (`Rendered` gains `dix: Vec<u32>` (item → deco index + 1), `decos`, and
+`bg_urls: Vec<Vec<u8>>`, the background picture addresses, without `url(…)` and quotes, in
+order: picture `npics + k` is `bg_urls[k]`, which the caller appends to the page's pictures).
+`paint_page` paints with `boxes::paint_x`. Read from the computed box3 style: radii
+(horizontal from `BoxStyle`, vertical from `deco.radius_v_*`), border styles and colours per
+side, padding, `outline-*`, `opacity`, `object-fit` (for `img`), `text-overflow`; from css's text
+properties (`computed_text3` 135 box-shadow → `css::shadows`, 137 background-image or 136
+background → `css::bg_layers`) shadows and layers (stops, angle, `circle`, repeat, origin, clip;
+position and size read from the layer's remaining words here: `left`/`right`/`top`/`bottom`/
+`center`, lengths, `/ cover|contain|lengths`). A Deco is made only when something in it is not
+what plain boxes paint (a radius, a non-solid or multicoloured border, a translucent colour, a
+shadow, a layer, an outline, opacity below 1, an `img` with object-fit, an ellipsis).
+
+Work-arounds for css: `computed_text3` gives a box-shadow or background value only when it is a
+single word (several words are not read as text: `x3long` takes one word), so `text_fallback`
+finds the winning declaration's text among the matching rules and inline declarations
+(`!important`, then inline, then specificity, then order; `var()` not substituted). css
+composites a translucent colour over a fixed 0x101418, so `part_rgba` recovers the alpha of
+`rgb()`/`rgba()` colours written in box-shadow and background (a border colour stays opaque).
+
+Proved: `clen`, `calc_st`, `ext3`, `basis_of`, `asp_st`, `bst`, `fld_sp` ≡ their specs, so
+`items ≡ specs.items_w` covers them; `tagged`, `shown`, `covered` unchanged. Decorations are
+only tested: corpus pages `33-radius` … `37-images-opacity` against headless Chrome (contact
+sheet), and `model/items_model.py` (35 of 37 pages agree at 800 px; 04-forms and 24-badge
+differed before this wave).
+
+Mutation check (built with `tools/rbuild build //render:render`, then reverted and touched): R5
+`clen` (code only) maps css kind 14 (sum) to boxes' `min()` (`l.kind - 13`): fails in
+`items-clen` (`≡ specs.clen`).
+
 ## Proved (code ≡ spec, and theorems about the spec)
 
 Every function in `src/` is total (`#![total]`) and proved free of overflow and out-of-bounds
@@ -319,7 +362,7 @@ P6 PPM as tall as the page (at most 8192 px); it prints title, height, item coun
 - boxes: no borders, padding or backgrounds on inline boxes and no inline-block (form controls
   show their text without a frame); `vertical-align` (sub/sup) not applied; no list marker styles
   other than square/decimal (nested `ul` markers, `disc`, `circle`); dashed/dotted borders draw
-  solid; no `Item` for a forced line break (render uses a pre-line `"\n"`), no clipping.
+  solid (wave 70: drawn by `paint_x` with decorations); no `Item` for a forced line break (render uses a pre-line `"\n"`), no clipping.
 - css: `visibility` is not in `to_boxes` (render maps it to `Ext.hidden`); colours with alpha
   below 1 are composited over a dark 0x101418 instead of kept as alpha; no `letter-spacing`,
   `word-spacing`, `text-transform: capitalize`; the UA sheet lacks `ul ul { circle }` and
